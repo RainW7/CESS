@@ -10,6 +10,7 @@ from .distortion import (
 )
 from .psf2d import (
     PSFKernel2D, Kernel2DOptics, FITS2DPSFOptics, CSSTOpticalPSF, CSSTSLSPSFInterp, measure_psf_metrics,
+    psf_wavefront_mismatch_metrics,
 )
 from .static import IntrinsicGaussian, GaussianOptics, render_gaussian
 from .line import render_rotating_line
@@ -35,11 +36,17 @@ from .ccd_field import (
     PointingSpec, build_sky_catalog_from_cess,
     build_dense_pointing_catalog_from_cess, render_ccd_field, write_ccd_field_fits,
 )
+from .crowding import (
+    build_contamination_mask, build_contaminant_slope_basis, extract_target_cutout_and_contaminants,
+    fit_crowded_kinematics_2d, fit_crowded_multiroll_kinematics_2d,
+)
 
 __all__ = [
     "CSSTChipGeometry", "CSSTFieldDistortion", "PolynomialGeometry", "load_chip_geometry",
     "load_polynomial_geometry", "PSFKernel2D", "Kernel2DOptics", "FITS2DPSFOptics",
     "CSSTOpticalPSF", "CSSTSLSPSFInterp", "measure_psf_metrics", "adaptive_spatial_samples",
+    "psf_wavefront_mismatch_metrics", "build_contamination_mask", "build_contaminant_slope_basis",
+    "extract_target_cutout_and_contaminants", "fit_crowded_kinematics_2d", "fit_crowded_multiroll_kinematics_2d",
     "spatial_samples", "component_bounds", "render_static_separable_fft", "reflected_geometry",
     "Spectrum", "Response", "LinearGeometry", "legacy_linear_geometry",
     "IntrinsicGaussian", "GaussianOptics", "render_gaussian",

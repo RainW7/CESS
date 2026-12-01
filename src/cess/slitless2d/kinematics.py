@@ -25,7 +25,7 @@ import numpy as np
 from numpy.polynomial.hermite import hermgauss
 from scipy.fft import irfft2, next_fast_len, rfft2
 from scipy.ndimage import gaussian_filter
-from scipy.optimize import minimize
+from scipy.optimize import lsq_linear, minimize
 from scipy.special import ndtr
 
 from .models import LinearGeometry
@@ -515,6 +515,206 @@ def _profile_amplitudes(data_flat, line_flat, cont_flat, inv_var_flat, fit_bkg=T
     return max(0.0, float(best_chi2)), float(a), float(b), float(bkg)
 
 
+def _linear_constraints(count, bounds=(), priors=()):
+    bounds = tuple(bounds) if len(bounds) else ((0.0, np.inf),) * count
+    priors = tuple(priors) if len(priors) else (None,) * count
+    if len(bounds) != count or len(priors) != count:
+        raise ValueError('supply one bound and one prior per contaminant template')
+    for lo, hi in bounds:
+        if not (lo <= hi and lo < np.inf and hi > -np.inf):
+            raise ValueError('invalid contaminant amplitude bounds')
+    for prior in priors:
+        if prior is not None:
+            mu, sigma = prior
+            if not np.isfinite(mu) or not sigma > 0:
+                raise ValueError('contaminant priors require finite means and positive sigmas')
+    return bounds, priors
+
+
+def _active_pixels(mask, weight):
+    good = np.isfinite(weight) & (weight > 0)
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.dtype != bool or mask.shape != weight.shape:
+            raise ValueError('active_mask must be boolean and match the flattened weights')
+        good &= mask
+    if np.count_nonzero(good) < 4:
+        raise ValueError('at least four active pixels with positive weight are required')
+    return good
+
+
+def _weighted_block(y, columns, w, fit_bkg):
+    """Eliminate one visit's free sky offset before applying inverse-variance weights."""
+    A = np.column_stack(columns)
+    if fit_bkg:
+        wn = w / w.sum()
+        # Subtract a reference before the weighted mean. A constant column
+        # (exactly degenerate with sky) then vanishes even at high count levels.
+        ref = A[0].copy()
+        A -= ref
+        offset = wn @ A
+        A -= offset
+        centered_y = y - y[0]
+        y_offset = float(wn @ centered_y)
+        centered_y -= y_offset
+        ym, means = y[0] + y_offset, ref + offset
+    else:
+        centered_y = y
+        ym, means = 0.0, np.zeros(A.shape[1])
+    root = np.sqrt(w)
+    return A * root[:, None], centered_y * root, ym, means
+
+
+def _reduce_linear_system(A, y):
+    """Retain the orthogonal residual explicitly, including for rank-deficient A."""
+    if A.shape[0] <= A.shape[1] + 4:
+        return A, y, 0.0
+    Q, R = np.linalg.qr(A, mode='reduced')
+    qty = Q.T @ y
+    perp = y - Q @ qty
+    return R, qty, float(perp @ perp)
+
+
+def _bounded_profile(A, y, bounds, priors):
+    """Profile line, continuum and extra amplitudes, including Gaussian prior rows."""
+    rows, targets = [], []
+    for j, prior in enumerate(priors, start=2):
+        if prior is not None and np.isfinite(prior[1]):
+            mu, sigma = prior
+            row = np.zeros(A.shape[1])
+            row[j] = 1.0 / sigma
+            rows.append(row)
+            targets.append(mu / sigma)
+    if rows:
+        A = np.vstack([A, *rows])
+        y = np.r_[y, targets]
+    R, qty, perp2 = _reduce_linear_system(A, y)
+    lo, hi = np.asarray(((0.0, np.inf),) * 2 + bounds).T
+    # Zero columns have arbitrary feasible amplitudes. Equality bounds fix a
+    # coefficient exactly and are eliminated before calling SciPy's BVLS.
+    coeff = np.clip(np.zeros_like(lo), lo, hi)
+    free = (lo < hi) & np.any(R != 0, axis=0)
+    if free.any():
+        rhs = qty - R[:, ~free] @ coeff[~free]
+        matrix = R[:, free]
+        limits = lo[free], hi[free]
+        try:
+            result = lsq_linear(matrix, rhs, bounds=limits, method='bvls')
+        except np.linalg.LinAlgError:
+            result = None
+        if result is None or not result.success:
+            result = lsq_linear(matrix, rhs, bounds=limits, method='trf')
+        if not result.success:
+            raise RuntimeError(f'bounded template fit failed: {result.message}')
+        coeff[free] = result.x
+    residual = qty - R @ coeff
+    return float(residual @ residual + perp2), coeff
+
+
+def _profile_linear_templates(
+    data_flat: np.ndarray, line_flat: np.ndarray, cont_flat: np.ndarray, inv_var_flat: np.ndarray,
+    *, extra_templates: tuple[np.ndarray, ...] = (), extra_bounds: tuple[tuple[float, float], ...] = (),
+    extra_priors: tuple[tuple[float, float] | None, ...] = (), fit_bkg: bool = True,
+    active_mask: np.ndarray | None = None,
+) -> tuple[float, float, float, float, np.ndarray]:
+    """Profile a single stamp. Return penalized chi-square, amplitudes, sky and extras."""
+    if not extra_templates and active_mask is None:
+        return (*_profile_amplitudes(data_flat, line_flat, cont_flat, inv_var_flat, fit_bkg),
+                np.empty(0, float))
+    m = _active_pixels(active_mask, inv_var_flat)
+    y, line, cont, w = data_flat[m], line_flat[m], cont_flat[m], inv_var_flat[m]
+    if not extra_templates:
+        return (*_profile_amplitudes(y, line, cont, w, fit_bkg), np.empty(0, float))
+    bounds, priors = _linear_constraints(len(extra_templates), extra_bounds, extra_priors)
+    extras = [t[m] for t in extra_templates]
+    if not any(t.any() for t in extras):
+        # Exactly recover the legacy two-column profile even at very high counts.
+        chi2, a, b, bkg = _profile_amplitudes(y, line, cont, w, fit_bkg)
+        coeff = np.array([np.clip(p[0] if p is not None else 0.0, lo, hi)
+                          for (lo, hi), p in zip(bounds, priors)])
+        return chi2 + _prior_cost(coeff, priors), a, b, bkg, coeff
+    A, yw, ym, means = _weighted_block(y, [line, cont, *extras], w, fit_bkg)
+    chi2, coeff = _bounded_profile(A, yw, bounds, priors)
+    return chi2, float(coeff[0]), float(coeff[1]), float(ym - means @ coeff), coeff[2:]
+
+
+def _prior_cost(coeff, priors):
+    return sum(((c - p[0]) / p[1]) ** 2 for c, p in zip(coeff, priors) if p is not None)
+
+
+@dataclass
+class _FitPixels:
+    """Per-visit flat templates and inclusion mask; extra variance is in image coordinates."""
+    mask: np.ndarray | None
+    templates: tuple
+    bounds: tuple
+    priors: tuple
+    variance: np.ndarray | None
+
+    @classmethod
+    def from_visit(cls, shape, *, pixel_mask=None, contaminant_templates=None,
+                   contaminant_bounds=None, contaminant_priors=None, contaminant_variance_e=None):
+        mask = None
+        if pixel_mask is not None:
+            m = np.asarray(pixel_mask)
+            if m.shape != shape or m.dtype != bool or m.sum() < 4:
+                raise ValueError('pixel_mask must match the stamp and include at least four pixels')
+            mask = m.ravel()
+        templates = []
+        for img in (() if contaminant_templates is None else contaminant_templates):
+            t = np.asarray(img, float)
+            if t.shape != shape or not np.isfinite(t.ravel() if mask is None else t.ravel()[mask]).all():
+                raise ValueError('contaminant templates must match the stamp and be finite on active pixels')
+            templates.append(t.ravel())
+        for values in (contaminant_bounds, contaminant_priors):
+            if values is not None and len(values) != len(templates):
+                raise ValueError('expected one bound/prior per contaminant template')
+        bounds, priors = _linear_constraints(len(templates),
+                                            () if contaminant_bounds is None else contaminant_bounds,
+                                            () if contaminant_priors is None else contaminant_priors)
+        variance = None
+        if contaminant_variance_e is not None:
+            variance = np.asarray(contaminant_variance_e, float)
+            if variance.shape != shape or not np.isfinite(variance).all() or (variance < 0).any():
+                raise ValueError('contaminant_variance_e must be finite, nonnegative and match the stamp')
+        return cls(mask, tuple(templates), bounds, priors, variance)
+
+    def contaminant_image(self, coeff, shape):
+        image = np.zeros(shape)
+        for c, t in zip(coeff, self.templates):
+            image += c * t.reshape(shape)
+        return image
+
+    def clip(self, data, model, variance, threshold):
+        active = np.arange(data.size) if self.mask is None else np.flatnonzero(self.mask)
+        z = np.abs((data.ravel()[active] - model.ravel()[active]) / np.sqrt(variance.ravel()[active]))
+        keep = z <= threshold
+        minimum = min(active.size, max(16, int(0.4 * active.size)))
+        if keep.sum() < minimum:
+            keep[np.argsort(z, kind='stable')[:minimum]] = True
+        self.mask = np.zeros(data.size, dtype=bool)
+        self.mask[active[keep]] = True
+
+
+def _initial_variance(data, continuum, mask, floor):
+    active = slice(None) if mask is None else mask
+    if not (np.isfinite(data.ravel()[active]).all() and np.isfinite(continuum.ravel()[active]).all()):
+        raise ValueError('science data and continuum must be finite on included pixels')
+    if mask is None:
+        smooth = gaussian_filter(data, sigma=1.0)
+    else:
+        # Excluded pixels (including NaNs) must not leak into nearby IRLS weights.
+        m = mask.reshape(data.shape)
+        norm = gaussian_filter(m.astype(float), sigma=1.0)
+        smooth = gaussian_filter(np.where(m, data, 0.0), sigma=1.0) / np.where(norm > 0, norm, 1)
+    return np.maximum(smooth, 0.0) + floor
+
+
+def _check_clip(threshold):
+    if threshold is not None and not (np.isfinite(threshold) and threshold > 0):
+        raise ValueError('robust_sigma_clip must be finite and positive')
+
+
 # Default realistic physical priors (in parameter units)
 DEFAULT_PRIORS = {
     'vproj_bounds': (-450.0, 450.0),
@@ -546,6 +746,12 @@ def fit_kinematics_2d(
     compute_covariance: bool = True,
     use_irls: bool = True,
     rt_prior: bool = False,
+    pixel_mask: np.ndarray | None = None,
+    contaminant_templates: list[np.ndarray] | tuple[np.ndarray, ...] | None = None,
+    contaminant_priors: list[tuple[float, float] | None] | tuple[tuple[float, float] | None, ...] | None = None,
+    contaminant_bounds: list[tuple[float, float]] | tuple[tuple[float, float], ...] | None = None,
+    contaminant_variance_e: np.ndarray | None = None,
+    robust_sigma_clip: float | None = None,
 ):
     """Continuous 2D forward-modeling fit of a rotating disk emission line.
 
@@ -565,6 +771,13 @@ def fit_kinematics_2d(
         - ``oracle_fixed``: frees only (vproj, log_rt) (v1 comparison baseline).
     rt_prior : bool
         If True, applies weak Gaussian prior on log(Rt/Re); default False (flat).
+    pixel_mask, robust_sigma_clip : boolean image, optional positive float
+        True includes a pixel. Optional clipping uses the first null fit once.
+    contaminant_templates, contaminant_bounds, contaminant_priors : sequences
+        Additive electron images with bounded amplitudes and optional (mean, sigma)
+        Gaussian priors. The reported objectives include all prior penalties.
+    contaminant_variance_e : 2D ndarray, optional
+        Additional electron-count variance, e.g. shot noise from a removed neighbor.
     """
     t0 = time.perf_counter()
     data = np.asarray(observed_minus_bkg, float)
@@ -572,8 +785,14 @@ def fit_kinematics_2d(
     if data.shape != renderer.shape_yx or cont.shape != renderer.shape_yx:
         raise ValueError('data, continuum_template, and renderer shapes must match')
     var_floor = float(background_e) + float(read_noise_e) ** 2
-    if var_floor <= 0:
+    if not np.isfinite(var_floor) or var_floor <= 0:
         raise ValueError('background_e + read_noise_e^2 must be positive')
+    _check_clip(robust_sigma_clip)
+    pixels = _FitPixels.from_visit(data.shape, pixel_mask=pixel_mask, contaminant_templates=contaminant_templates,
+                                   contaminant_priors=contaminant_priors, contaminant_bounds=contaminant_bounds,
+                                   contaminant_variance_e=contaminant_variance_e)
+    if pixels.variance is not None:
+        var_floor = var_floor + pixels.variance
 
     cfg = dict(DEFAULT_PRIORS)
     if priors:
@@ -582,8 +801,7 @@ def fit_kinematics_2d(
         cfg['log_rt_over_re_prior_sigma'] = np.inf
 
     # Stage 1 variance: lightly smoothed public data prevents single-pixel Mighell bias
-    smooth_sig = np.maximum(gaussian_filter(data, sigma=1.0), 0.0)
-    var1 = smooth_sig + var_floor
+    var1 = _initial_variance(data, cont, pixels.mask, var_floor)
 
     data_flat = data.ravel()
     cont_flat = cont.ravel()
@@ -649,17 +867,18 @@ def fit_kinematics_2d(
             log_re_ratio=lre,
             delta_pa_deg=dpa,
         )
-        chi2, a, b, bkg = _profile_amplitudes(data_flat, img.ravel(), cont_flat, inv_var_flat, fit_bkg=True)
-        q = chi2 + _penalty(p, is_null=is_null)
-        return q, chi2, a, b, bkg, img
+        total, a, b, bkg, coeff = _profile_linear_templates(
+            data_flat, img.ravel(), cont_flat, inv_var_flat, active_mask=pixels.mask,
+            extra_templates=pixels.templates, extra_bounds=pixels.bounds, extra_priors=pixels.priors)
+        q = total + _penalty(p, is_null=is_null)
+        return q, max(0.0, total - _prior_cost(coeff, pixels.priors)), a, b, bkg, img, coeff
 
     def _fit_null(inv_var_flat, p0_full):
         if not null_free:
             p_null = p0_full.copy()
             p_null[0] = 0.0
             p_null[1] = math.log(0.7)
-            q, chi2, a, b, bkg, img = _eval_obj(p_null, inv_var_flat, is_null=True)
-            return p_null, q, chi2, a, b, bkg, img, True
+            return p_null, *_eval_obj(p_null, inv_var_flat, is_null=True), True
         z0 = p0_full[null_free] / scales[null_free]
         zb = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in null_free]
 
@@ -676,8 +895,7 @@ def fit_kinematics_2d(
         p_null[0] = 0.0
         p_null[1] = math.log(0.7)
         p_null[null_free] = res.x * scales[null_free]
-        q, chi2, a, b, bkg, img = _eval_obj(p_null, inv_var_flat, is_null=True)
-        return p_null, q, chi2, a, b, bkg, img, bool(res.success or res.status == 0)
+        return p_null, *_eval_obj(p_null, inv_var_flat, is_null=True), bool(res.success or res.status == 0)
 
     # Initial neutral vector
     p_init = np.zeros(n_par, float)
@@ -686,19 +904,18 @@ def fit_kinematics_2d(
         p_init[3] = cfg['sigma_v_prior_center']
 
     # Step 1: Fit null model under stage-1 smoothed variance, then build unbiased model variance!
-    p_null1, q_null1, chi2_null1, a_n1, b_n1, bkg_n1, img_n1, ok_n1 = _fit_null(1.0 / var1.ravel(), p_init)
-    if use_irls:
+    stage1 = _fit_null(1.0 / var1.ravel(), p_init)
+    p_null1, _, _, a_n1, b_n1, bkg_n1, img_n1, coeff_n1, _ = stage1
+    if use_irls or robust_sigma_clip is not None:
         model_null1 = a_n1 * img_n1 + b_n1 * cont + bkg_n1
-        var_final = np.maximum(model_null1, 0.0) + var_floor
-        inv_var = 1.0 / var_final.ravel()
-        # Refit null under unbiased fixed model variance so nested comparison is exact!
-        p_null, q_null, chi2_null, a_null, b_null, bkg_null, img_null, ok_null = _fit_null(inv_var, p_null1)
-    else:
-        var_final = var1
-        inv_var = 1.0 / var_final.ravel()
-        p_null, q_null, chi2_null, a_null, b_null, bkg_null, img_null, ok_null = (
-            p_null1, q_null1, chi2_null1, a_n1, b_n1, bkg_n1, img_n1, ok_n1
-        )
+        if pixels.templates:
+            model_null1 += pixels.contaminant_image(coeff_n1, data.shape)
+    var_final = np.maximum(model_null1, 0.0) + var_floor if use_irls else var1
+    inv_var = 1.0 / var_final.ravel()
+    if robust_sigma_clip is not None:
+        pixels.clip(data, model_null1, var_final, robust_sigma_clip)
+    final_null = _fit_null(inv_var, p_null1) if use_irls or robust_sigma_clip is not None else stage1
+    p_null, q_null, chi2_null, a_null, b_null, bkg_null, img_null, coeff_null, ok_null = final_null
 
     # Step 2: Multi-start continuous rotating fit (symmetric signed starts + nested null baseline)
     zb_full = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in range(n_par)]
@@ -735,11 +952,11 @@ def fit_kinematics_2d(
             best_p = cand_p
             best_ok = True
 
-    q_rot, chi2_rot, a_rot, b_rot, bkg_rot, img_rot = _eval_obj(best_p, inv_var, is_null=False)
+    q_rot, chi2_rot, a_rot, b_rot, bkg_rot, img_rot, coeff_rot = _eval_obj(best_p, inv_var, is_null=False)
     # Protect exact nesting
     if q_rot > q_null:
         best_p = p_null.copy()
-        q_rot, chi2_rot, a_rot, b_rot, bkg_rot, img_rot = q_null, chi2_null, a_null, b_null, bkg_null, img_null
+        q_rot, chi2_rot, a_rot, b_rot, bkg_rot, img_rot, coeff_rot = final_null[1:-1]
 
     vproj_fit, rt_fit, vsys_fit, sigv_fit, lre_fit, dpa_fit = _unpack(best_p)
     delta_q = max(0.0, float(q_null - q_rot))
@@ -755,7 +972,8 @@ def fit_kinematics_2d(
     if compute_covariance and a_rot > 1e-10:
         # Build Jacobian of weighted residual wrt nonlinear params (at profiled linear amplitudes)
         eps_phys = np.array([5.0, 0.05, 5.0, 2.0, 0.02, 1.0])[:n_par]
-        w_sqrt = np.sqrt(inv_var)
+        active = slice(None) if pixels.mask is None else pixels.mask
+        w_sqrt = np.sqrt(inv_var[active])
         # Include linear parameters (a_line, a_cont, bkg) in full Gauss-Newton Fisher matrix
         # so amplitude-velocity covariance is properly propagated!
         cols = []
@@ -765,19 +983,24 @@ def fit_kinematics_2d(
             pm = best_p.copy(); pm[j] = max(lo_b[j], best_p[j] - step)
             denom = pp[j] - pm[j]
             if denom <= 0:
-                cols.append(np.zeros_like(data_flat))
+                cols.append(np.zeros_like(w_sqrt))
                 continue
             vp, rtp, vsp, svp, lrp, dap = _unpack(pp)
             vm, rtm, vsm, svm, lrm, dam = _unpack(pm)
             ip = renderer.render(vproj_km_s=vp, rt_pixel=rtp, v_sys_km_s=vsp, sigma_v_km_s=svp, log_re_ratio=lrp, delta_pa_deg=dap)
             im = renderer.render(vproj_km_s=vm, rt_pixel=rtm, v_sys_km_s=vsm, sigma_v_km_s=svm, log_re_ratio=lrm, delta_pa_deg=dam)
-            cols.append((a_rot * (ip.ravel() - im.ravel()) / denom) * w_sqrt)
+            cols.append((a_rot * (ip.ravel()[active] - im.ravel()[active]) / denom) * w_sqrt)
         # Add linear nuisance columns (line amp, cont amp, bkg offset)
-        cols.append(img_rot.ravel() * w_sqrt)
-        cols.append(cont_flat * w_sqrt)
-        cols.append(np.ones_like(data_flat) * w_sqrt)
+        cols.append(img_rot.ravel()[active] * w_sqrt)
+        cols.append(cont_flat[active] * w_sqrt)
+        cols.append(w_sqrt)
+        for t, (lo, hi) in zip(pixels.templates, pixels.bounds):
+            cols.append(t[active] * w_sqrt if lo < hi else np.zeros_like(w_sqrt))
         J = np.column_stack(cols)
         H = J.T @ J
+        for j, prior in enumerate(pixels.priors, start=n_par + 3):
+            if prior is not None:
+                H[j, j] += 1.0 / prior[1] ** 2
         # Add prior precision on nonlinear diagonal
         prior_sig = [
             np.inf, cfg['log_rt_over_re_prior_sigma'],
@@ -787,11 +1010,22 @@ def fit_kinematics_2d(
         for j, ps in enumerate(prior_sig):
             if np.isfinite(ps) and ps > 0:
                 H[j, j] += 1.0 / (ps * ps)
-        # Tiny ridge for numerical safety if linear continuum is zero
-        H_reg = H + np.diag(np.full(H.shape[0], 1e-12))
         try:
-            cov_full = np.linalg.inv(H_reg)
-            cov = cov_full[:n_par, :n_par]
+            if pixels.templates:
+                # Marginalize even when neighbors are exactly collinear with
+                # one another, sky or continuum. Scale the linear block so its
+                # numerical rank does not depend on template flux units.
+                linear = H[n_par:, n_par:]
+                scale = np.sqrt(np.diag(linear))
+                scale[scale == 0] = 1.0
+                cross = H[:n_par, n_par:] / scale
+                corr = linear / scale[:, None] / scale
+                marginal = H[:n_par, :n_par] - cross @ np.linalg.pinv(corr, hermitian=True) @ cross.T
+                cov = np.linalg.inv(marginal + np.eye(n_par) * 1e-12)
+            else:
+                # Preserve the original ridge for the two-amplitude fit.
+                H_reg = H + np.diag(np.full(H.shape[0], 1e-12))
+                cov = np.linalg.inv(H_reg)[:n_par, :n_par]
             if cov[0, 0] > 0:
                 vproj_err = float(math.sqrt(cov[0, 0]))
             # Propagate (vproj, log_rt) covariance to V(R) via Jacobian
@@ -816,8 +1050,10 @@ def fit_kinematics_2d(
         except np.linalg.LinAlgError:
             pass
 
-    model_rot = a_rot * img_rot + b_rot * cont + bkg_rot
-    model_null = a_null * img_null + b_null * cont + bkg_null
+    contaminant_model = pixels.contaminant_image(coeff_rot, data.shape)
+    model_rot = a_rot * img_rot + b_rot * cont + bkg_rot + contaminant_model
+    model_null = a_null * img_null + b_null * cont + bkg_null + pixels.contaminant_image(coeff_null, data.shape)
+    used = np.ones(data.shape, bool) if pixels.mask is None else pixels.mask.reshape(data.shape).copy()
     v_at_bound = bool(abs(vproj_fit - lo_b[0]) < 1.0 or abs(vproj_fit - hi_b[0]) < 1.0)
     rt_at_bound = bool(abs(best_p[1] - lo_b[1]) < 1e-3 or abs(best_p[1] - hi_b[1]) < 1e-3)
 
@@ -849,9 +1085,41 @@ def fit_kinematics_2d(
         'projected_curve_err_km_s': curve_err.tolist(),
         'model_rot': model_rot,
         'model_null': model_null,
+        'contaminant_amplitudes': coeff_rot.tolist(),
+        'contaminant_model': contaminant_model,
+        'pixel_mask_used': used,
+        'n_valid_pixels': int(used.sum()),
+        'masked_fraction': 1.0 - float(used.mean()),
         'variance_used': var_final,
         'fit_seconds': time.perf_counter() - t0,
     }
+
+
+def _profile_visit_blocks(data, images, continuum, weights, pixels):
+    """Stack two shared columns and disjoint neighbor columns after profiling each sky."""
+    offsets = 2 + np.r_[0, np.cumsum([len(p.templates) for p in pixels], dtype=int)]
+    blocks, targets, means = [], [], []
+    perp2 = 0.0
+    for k, p in enumerate(pixels):
+        m = _active_pixels(p.mask, weights[k])
+        cols = [images[k].ravel()[m], continuum[k][m], *(t[m] for t in p.templates)]
+        A, y, ym, am = _weighted_block(data[k][m], cols, weights[k][m], True)
+        R, qty, loss = _reduce_linear_system(A, y)
+        block = np.zeros((R.shape[0], offsets[-1]))
+        block[:, :2] = R[:, :2]
+        block[:, offsets[k]:offsets[k+1]] = R[:, 2:]
+        blocks.append(block)
+        targets.append(qty)
+        means.append((ym, am))
+        perp2 += loss
+    bounds = tuple(b for p in pixels for b in p.bounds)
+    priors = tuple(v for p in pixels for v in p.priors)
+    total, coeff = _bounded_profile(np.vstack(blocks), np.concatenate(targets), bounds, priors)
+    total += perp2
+    extras = [coeff[i:j] for i, j in zip(offsets[:-1], offsets[1:])]
+    bkgs = [float(ym - am[:2] @ coeff[:2] - am[2:] @ c) for (ym, am), c in zip(means, extras)]
+    chi2 = max(0.0, total - _prior_cost(coeff[2:], priors))
+    return total, chi2, float(coeff[0]), float(coeff[1]), bkgs, extras
 
 
 def fit_multiroll_kinematics_2d(
@@ -862,6 +1130,7 @@ def fit_multiroll_kinematics_2d(
     curve_radii_over_re: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0),
     free_per_visit_vsys: bool = True,
     rt_prior: bool = False,
+    robust_sigma_clip: float | None = None,
 ):
     """Jointly fit K >= 2 independent slitless roll visits of the same galaxy.
 
@@ -869,6 +1138,9 @@ def fit_multiroll_kinematics_2d(
         ``observed_minus_bkg``, ``background_e``, ``read_noise_e``,
         ``renderer`` (FastMultiLineRenderer built at that visit's detector PA),
         ``continuum_template``.
+        Optional pixel_mask, contaminant_templates, contaminant_bounds,
+        contaminant_priors and contaminant_variance_e apply to that visit.
+        Clipping uses its initial null fit and is frozen for the joint comparison.
 
     All visits share the physical sky parameters ``(vproj, log_rt, sigma_v,
     log_re_ratio, delta_pa)`` and common line/continuum normalizations (when
@@ -893,14 +1165,31 @@ def fit_multiroll_kinematics_2d(
     inv_vars = []
     data_flats = []
     cont_flats = []
+    pixels = []
+    floors = []
+    _check_clip(robust_sigma_clip)
     for vis in visits:
         d = np.asarray(vis['observed_minus_bkg'], float)
         c = np.asarray(vis['continuum_template'], float)
+        if d.shape != vis['renderer'].shape_yx or c.shape != d.shape:
+            raise ValueError('visit data, continuum and renderer shapes must match')
+        p = _FitPixels.from_visit(d.shape, **{key: vis.get(key) for key in (
+            'pixel_mask', 'contaminant_templates', 'contaminant_priors', 'contaminant_bounds',
+            'contaminant_variance_e')})
+        pixels.append(p)
         vf = float(vis['background_e']) + float(vis['read_noise_e']) ** 2
-        v1 = np.maximum(gaussian_filter(d, sigma=1.0), 0.0) + vf
+        if not np.isfinite(vf) or vf <= 0:
+            raise ValueError('background_e + read_noise_e^2 must be positive')
+        if p.variance is not None:
+            vf = vf + p.variance
+        floors.append(vf)
+        v1 = _initial_variance(d, c, p.mask, vf)
         data_flats.append(d.ravel())
         cont_flats.append(c.ravel())
         inv_vars.append(1.0 / v1.ravel())
+    joint_deblend = robust_sigma_clip is not None or any(
+        p.templates or p.mask is not None or p.variance is not None for p in pixels)
+    empty_coeffs = [np.empty(0, float)] * n_visits
 
     # Shared parameter layout:
     # [vproj, log_rt, (sigma_v, log_re_ratio, delta_pa)?, v_sys_0, (v_sys_1, ...)?]
@@ -970,6 +1259,8 @@ def fit_multiroll_kinematics_2d(
                 delta_pa_deg=dpa,
             )
             imgs.append(img)
+            if joint_deblend:
+                continue
             w = iv_list[k]
             wsum = float(np.sum(w))
             lf = img.ravel()
@@ -986,6 +1277,10 @@ def fit_multiroll_kinematics_2d(
             lc_dot += float(lc @ (w * cc))
             ly += float(lc @ (w * yc))
             cy += float(cc @ (w * yc))
+
+        if joint_deblend:
+            total, chi2, a, b, bkgs, coeffs = _profile_visit_blocks(data_flats, imgs, cont_flats, iv_list, pixels)
+            return total + _penalty(p, is_null=is_null), chi2, a, b, bkgs, imgs, coeffs
 
         cands = [
             (0.0, 0.0),
@@ -1006,7 +1301,7 @@ def fit_multiroll_kinematics_2d(
         a, b = best_ab
         bkgs = [ym - a * lm - b * cm for ym, lm, cm in means]
         chi2 = max(0.0, float(best_chi2))
-        return chi2 + _penalty(p, is_null=is_null), chi2, float(a), float(b), bkgs, imgs
+        return chi2 + _penalty(p, is_null=is_null), chi2, float(a), float(b), bkgs, imgs, empty_coeffs
 
     def _fit_null_joint(iv_list, p0):
         if not null_free:
@@ -1032,14 +1327,19 @@ def fit_multiroll_kinematics_2d(
         p_init[2] = cfg['sigma_v_prior_center']
 
     # Stage 1 null -> unbiased IRLS model variances per visit
-    p_n1, _, _, a_n1, b_n1, bkgs_n1, imgs_n1, _ = _fit_null_joint(inv_vars, p_init)
+    p_n1, _, _, a_n1, b_n1, bkgs_n1, imgs_n1, coeffs_n1, _ = _fit_null_joint(inv_vars, p_init)
     iv_final = []
     for k, vis in enumerate(visits):
-        vf = float(vis['background_e']) + float(vis['read_noise_e']) ** 2
         m_null = a_n1 * imgs_n1[k] + b_n1 * np.asarray(vis['continuum_template'], float) + bkgs_n1[k]
-        iv_final.append(1.0 / (np.maximum(m_null, 0.0) + vf).ravel())
+        if pixels[k].templates:
+            m_null += pixels[k].contaminant_image(coeffs_n1[k], m_null.shape)
+        variance = np.maximum(m_null, 0.0) + floors[k]
+        iv_final.append(1.0 / variance.ravel())
+        if robust_sigma_clip is not None:
+            pixels[k].clip(data_flats[k], m_null, variance, robust_sigma_clip)
 
-    p_null, q_null, chi2_null, a_null, b_null, bkgs_null, imgs_null, ok_null = _fit_null_joint(iv_final, p_n1)
+    final_null = _fit_null_joint(iv_final, p_n1)
+    p_null, q_null, chi2_null, a_null, b_null, bkgs_null, imgs_null, coeffs_null, ok_null = final_null
 
     zb_full = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in range(n_par)]
     starts = []
@@ -1060,10 +1360,10 @@ def fit_multiroll_kinematics_2d(
             best_p = res.x * scales
             best_ok = True
 
-    q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot = _eval_joint(best_p, iv_final, is_null=False)
+    q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot, coeffs_rot = _eval_joint(best_p, iv_final, is_null=False)
     if q_rot > q_null:
         best_p = p_null.copy()
-        q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot = q_null, chi2_null, a_null, b_null, bkgs_null, imgs_null
+        q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot, coeffs_rot = final_null[1:-1]
 
     vproj_fit, rt_fit, sigv_fit, lre_fit, dpa_fit, vsys_list = _unpack_shared(best_p)
     radii_pix = re0 * np.asarray(curve_radii_over_re, float)
@@ -1073,10 +1373,14 @@ def fit_multiroll_kinematics_2d(
     v_at_bound = bool(abs(vproj_fit - lo_b[0]) < 1.0 or abs(vproj_fit - hi_b[0]) < 1.0)
     rt_at_bound = bool(abs(best_p[1] - lo_b[1]) < 1e-3 or abs(best_p[1] - hi_b[1]) < 1e-3)
 
+    counts = [d.size if p.mask is None else int(p.mask.sum()) for d, p in zip(data_flats, pixels)]
     return {
         'status': 'ok' if (best_ok and a_rot > 1e-10) else ('flat_velocity' if best_ok else 'fit_failed'),
         'nuisance_mode': nuisance_mode,
         'n_visits': n_visits,
+        'contaminant_amplitudes_per_visit': [c.tolist() for c in coeffs_rot],
+        'n_valid_pixels_per_visit': counts,
+        'masked_fraction_per_visit': [1.0 - n / d.size for n, d in zip(counts, data_flats)],
         'vproj_km_s': vproj_fit,
         'rt_pixel': rt_fit,
         'rt_over_re': rt_fit / re0,

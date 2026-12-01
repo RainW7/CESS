@@ -251,6 +251,8 @@ def get_csst_preset(
     psf_pca_dir=None,
     apply_field_distortion: bool = False,
     field_aberration_strength: float = 1.0,
+    zernike_delta_nm: tuple[float, ...] | None = None,
+    calibration_source_xy: tuple[float, float] | None = None,
 ):
     """Build a self-consistent CSST slitless preset for GU, GV, or GI.
 
@@ -366,7 +368,8 @@ def get_csst_preset(
     if psf_mode in ('csst_optical_2d', 'csst_spec_optical_2d'):
         target = spec['ree80_arcsec'] if psf_mode == 'csst_optical_2d' else .30
         optics = CSSTOpticalPSF(band=b, chip_id=chip_id, target_ree80_arcsec=target,
-                                field_aberration_strength=field_aberration_strength)
+                                field_aberration_strength=field_aberration_strength,
+                                zernike_delta_nm=zernike_delta_nm, calibration_source_xy=calibration_source_xy)
     elif psf_mode == 'fits_2d':
         if psf_fits_path is None:
             raise ValueError('fits_2d requires psf_fits_path')

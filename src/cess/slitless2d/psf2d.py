@@ -49,7 +49,7 @@ CHIP_CONF_PAIR = {
 
 __all__ = [
     "PSFKernel2D", "Kernel2DOptics", "FITS2DPSFOptics", "CSSTOpticalPSF",
-    "CSSTSLSPSFInterp", "measure_psf_metrics",
+    "CSSTSLSPSFInterp", "measure_psf_metrics", "psf_wavefront_mismatch_metrics",
 ]
 
 _ARCSEC_PER_RAD = 180.0 * 3600 / np.pi
@@ -262,6 +262,37 @@ class PSFKernel2D:
             )
         _, total = _flux(samples)
         return samples / total
+
+
+def psf_wavefront_mismatch_metrics(truth_kernel: PSFKernel2D, model_kernel: PSFKernel2D) -> dict:
+    """Compare unit-flux PSFs on a common chief-ray-centered oversampled grid.
+
+    Positive deltas mean model minus truth. The odd residual is reflected about
+    detector x=0 on this grid, preserving real shifts relative to the chief ray.
+    """
+    if (truth_kernel.oversamp != model_kernel.oversamp
+            or truth_kernel.pixel_scale_arcsec != model_kernel.pixel_scale_arcsec):
+        raise ValueError("PSFs need matching oversampling and detector pixel scales")
+    scale = truth_kernel.pixel_scale_arcsec / truth_kernel.oversamp
+    shape = np.maximum(truth_kernel.image.shape, model_kernel.image.shape)
+
+    def aligned(kernel):
+        widths = (shape - kernel.image.shape) // 2
+        return np.pad(kernel.image / kernel.image.sum(), [(w, w) for w in widths])
+
+    truth, model = aligned(truth_kernel), aligned(model_kernel)
+    diff = model - truth
+    norm = np.linalg.norm(truth)
+    tm, mm = measure_psf_metrics(truth, scale), measure_psf_metrics(model, scale)
+    de1, de2 = mm["e1"] - tm["e1"], mm["e2"] - tm["e2"]
+    return dict(l2_rel=float(np.linalg.norm(diff) / norm), l1_diff=float(np.abs(diff).sum()),
+                peak_abs_diff_rel=float(np.abs(diff).max() / truth.max()),
+                truth_metrics=tm, model_metrics=mm,
+                delta_centroid_xy_arcsec=tuple((b - a) * scale for a, b in
+                                               zip(tm["centroid_xy_pix"], mm["centroid_xy_pix"])),
+                delta_ree80_arcsec=mm["ree80_arcsec"] - tm["ree80_arcsec"],
+                delta_e1=de1, delta_e2=de2, delta_e_amp=math.hypot(de1, de2),
+                odd_parity_x_l2_rel=float(np.linalg.norm(0.5 * (diff - diff[:, ::-1])) / norm))
 
 
 class Kernel2DOptics(ABC):
@@ -677,6 +708,9 @@ class CSSTOpticalPSF(Kernel2DOptics):
     parametric OPDs; chip geometry fixes their radii and azimuths. Use numeric
     target_ree80_arcsec=0.30 for the technical-specification scenario. Pixel
     integration is available through the returned kernel's with_pixel_response().
+    zernike_delta_nm adds Noll Z4 through Z11 OPDs after that calibration.
+    calibration_source_xy fixes the optical evaluation at one detector position
+    on the same four-pixel field grid used for individual sources.
     """
     band: str = "GI"
     chip_id: int = 1
@@ -690,6 +724,8 @@ class CSSTOpticalPSF(Kernel2DOptics):
     stamp_half_pix: int = 15
     include_grism_dispersion_blur: bool = False
     grism_sigma_x_arcsec: float = 0.0
+    zernike_delta_nm: tuple[float, ...] | None = None
+    calibration_source_xy: tuple[float, float] | None = None
 
     def __post_init__(self):
         band = self.band.upper()
@@ -712,6 +748,14 @@ class CSSTOpticalPSF(Kernel2DOptics):
         object.__setattr__(self, "_center", _chip_center(self._chip))
         object.__setattr__(self, "_reference_A", BAND_PSF_REFERENCE[band][0])
         object.__setattr__(self, "_support_half_pix", self.stamp_half_pix)
+
+        for name, size in (("zernike_delta_nm", 8), ("calibration_source_xy", 2)):
+            value = getattr(self, name)
+            if value is not None:
+                values = np.asarray(value, dtype=float)
+                if values.shape != (size,) or not np.isfinite(values).all():
+                    raise ValueError(f"{name} requires a finite sequence of length {size}")
+                object.__setattr__(self, name, tuple(map(float, values)))
 
     @property
     def band_range_A(self):
@@ -795,6 +839,8 @@ class CSSTOpticalPSF(Kernel2DOptics):
                     defocus_nm=self._defocus_nm, diameter_m=self.diameter_m, obscuration=self.obscuration,
                     spider_width_frac=self.spider_width_frac, jitter_sigma_arcsec=self.jitter_sigma_arcsec,
                     field_aberration_strength=self.field_aberration_strength, stamp_half_pix=self.stamp_half_pix,
+                    zernike_delta_nm=None if self.zernike_delta_nm is None else list(self.zernike_delta_nm),
+                    calibration_source_xy=None if self.calibration_source_xy is None else list(self.calibration_source_xy),
                     detector_pixel_scale_arcsec=self.detector_pixel_scale_arcsec,
                     include_grism_dispersion_blur=self.include_grism_dispersion_blur,
                     grism_sigma_x_arcsec=self.grism_sigma_x_arcsec, includes_pixel_response=False,
@@ -805,15 +851,22 @@ class CSSTOpticalPSF(Kernel2DOptics):
         wave = _positive(wavelength_A, "wavelength_A")
         n = _integer(oversamp, "oversamp", 1)
         order = _integer(order, "order")
-        x, y = self._center if source_xy is None else _xy(source_xy)
+        if self.calibration_source_xy is not None:
+            x, y = self.calibration_source_xy
+        else:
+            x, y = self._center if source_xy is None else _xy(source_xy)
         return self._kernel(round(wave) or wave, 4*round(x/4), 4*round(y/4), order, n)
 
     @lru_cache(maxsize=128)
     def _kernel(self, wave, x, y, order, n):
         coeff = self._coefficients(x, y, self._defocus_nm)
+        # Apply the OPD offset after solving for the nominal chip-center focus.
+        if self.zernike_delta_nm is not None:
+            coeff += self.zernike_delta_nm
         grism = self.grism_sigma_x_arcsec if self.include_grism_dispersion_blur and order != 0 else 0
         stamp, retained = self._diffraction(wave, coeff, n, grism)
         info = dict(self.provenance(), source_xy=(x, y), focal_xy_mm=_focal_xy_mm(x, y, self._chip),
+                    effective_source_xy=(x, y), applied_zernike_delta_nm=list(self.zernike_delta_nm or (0.0,) * 8),
                     order=order, noll_4_to_11_opd_nm=coeff.tolist(), stamp_flux_fraction=float(retained),
                     applied_grism_sigma_x_arcsec=grism)
         return PSFKernel2D(stamp, n, self.detector_pixel_scale_arcsec, False, wave, info)
