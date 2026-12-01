@@ -1131,6 +1131,7 @@ def fit_multiroll_kinematics_2d(
     free_per_visit_vsys: bool = True,
     rt_prior: bool = False,
     robust_sigma_clip: float | None = None,
+    independent_visit_amplitudes: bool = False,
 ):
     """Jointly fit K >= 2 independent slitless roll visits of the same galaxy.
 
@@ -1142,15 +1143,18 @@ def fit_multiroll_kinematics_2d(
         contaminant_priors and contaminant_variance_e apply to that visit.
         Clipping uses its initial null fit and is frozen for the joint comparison.
 
-    All visits share the physical sky parameters ``(vproj, log_rt, sigma_v,
-    log_re_ratio, delta_pa)`` and common line/continuum normalizations (when
-    renderers are scaled to each visit's exposure time), while allowing
-    independent per-visit background offsets and (when ``free_per_visit_vsys=True``)
-    independent per-visit wavelength zero-point shifts ``v_sys_k``!
+    Visits share (vproj, log_rt, sigma_v, log_re_ratio, delta_pa). The first
+    visit defines the reference Re in pixels for rt and the reported curve.
+    Line and continuum amplitudes are shared by default. Set
+    independent_visit_amplitudes for distinct line complexes or epoch fluxes.
+    The scalar amplitude summaries are arithmetic means over the visits.
+    Each visit has its own sky offset and optional wavelength zero-point shift.
     """
     t0 = time.perf_counter()
     if len(visits) < 2:
         raise ValueError('Multi-roll fitting requires at least 2 visits')
+    if not isinstance(independent_visit_amplitudes, (bool, np.bool_)):
+        raise ValueError('independent_visit_amplitudes must be boolean')
 
     cfg = dict(DEFAULT_PRIORS)
     if priors:
@@ -1216,6 +1220,13 @@ def fit_multiroll_kinematics_2d(
     hi_b = np.array([b[1] for b in bounds], float)
     n_par = len(bounds)
     null_free = list(range(2, n_par))
+    null_log_rt = math.log(0.7)
+    if independent_visit_amplitudes:
+        if not lo_b[0] <= 0 <= hi_b[0]:
+            raise ValueError('vproj_bounds must include zero for a nested null')
+        if np.isfinite(cfg['log_rt_over_re_prior_sigma']):
+            null_log_rt = cfg['log_rt_over_re_prior_center']
+        null_log_rt = float(np.clip(null_log_rt, lo_b[1], hi_b[1]))
 
     def _unpack_shared(p):
         vproj = float(p[0])
@@ -1233,7 +1244,7 @@ def fit_multiroll_kinematics_2d(
 
     def _penalty(p, *, is_null=False):
         pen = 0.0
-        if not is_null and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
+        if (independent_visit_amplitudes or not is_null) and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
             pen += ((p[1] - cfg['log_rt_over_re_prior_center']) / cfg['log_rt_over_re_prior_sigma']) ** 2
         if n_shared_phys > 2 and np.isfinite(cfg['sigma_v_prior_sigma']):
             pen += ((p[2] - cfg['sigma_v_prior_center']) / cfg['sigma_v_prior_sigma']) ** 2
@@ -1245,7 +1256,7 @@ def fit_multiroll_kinematics_2d(
 
     def _eval_joint(p, iv_list, *, is_null=False):
         vproj, rt, sigv, lre, dpa, vsys_list = _unpack_shared(p)
-        # Eliminate per-visit weighted mean exactly, then solve common (a_line, a_cont) NNLS!
+        # The simple shared-amplitude fit accumulates centered normal equations.
         yy = ll = cc2 = lc_dot = ly = cy = 0.0
         imgs = []
         means = []
@@ -1259,7 +1270,7 @@ def fit_multiroll_kinematics_2d(
                 delta_pa_deg=dpa,
             )
             imgs.append(img)
-            if joint_deblend:
+            if independent_visit_amplitudes or joint_deblend:
                 continue
             w = iv_list[k]
             wsum = float(np.sum(w))
@@ -1278,9 +1289,23 @@ def fit_multiroll_kinematics_2d(
             ly += float(lc @ (w * yc))
             cy += float(cc @ (w * yc))
 
+        if independent_visit_amplitudes:
+            profiles = [
+                _profile_linear_templates(
+                    data, img.ravel(), cont, iv, extra_templates=pix.templates,
+                    extra_bounds=pix.bounds, extra_priors=pix.priors, active_mask=pix.mask,
+                )
+                for data, img, cont, iv, pix in zip(data_flats, imgs, cont_flats, iv_list, pixels)
+            ]
+            costs, lines, conts, bkgs, coeffs = zip(*profiles)
+            total = sum(costs)
+            chi2 = sum(max(0., cost - _prior_cost(c, pix.priors))
+                       for cost, c, pix in zip(costs, coeffs, pixels))
+            return total + _penalty(p, is_null=is_null), chi2, lines, conts, list(bkgs), imgs, coeffs
+
         if joint_deblend:
             total, chi2, a, b, bkgs, coeffs = _profile_visit_blocks(data_flats, imgs, cont_flats, iv_list, pixels)
-            return total + _penalty(p, is_null=is_null), chi2, a, b, bkgs, imgs, coeffs
+            return total + _penalty(p, is_null=is_null), chi2, [a] * n_visits, [b] * n_visits, bkgs, imgs, coeffs
 
         cands = [
             (0.0, 0.0),
@@ -1301,24 +1326,26 @@ def fit_multiroll_kinematics_2d(
         a, b = best_ab
         bkgs = [ym - a * lm - b * cm for ym, lm, cm in means]
         chi2 = max(0.0, float(best_chi2))
-        return chi2 + _penalty(p, is_null=is_null), chi2, float(a), float(b), bkgs, imgs, empty_coeffs
+        return chi2 + _penalty(p, is_null=is_null), chi2, [a] * n_visits, [b] * n_visits, bkgs, imgs, empty_coeffs
 
     def _fit_null_joint(iv_list, p0):
+        pn = p0.copy()
+        pn[:2] = (0.0, null_log_rt)
         if not null_free:
-            pn = p0.copy(); pn[0] = 0.0; pn[1] = math.log(0.7)
             return pn, *_eval_joint(pn, iv_list, is_null=True), True
         zb = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in null_free]
         z0 = p0[null_free] / scales[null_free]
 
         def fn(z):
-            p = p0.copy(); p[0] = 0.0; p[1] = math.log(0.7); p[null_free] = z * scales[null_free]
+            p = pn.copy()
+            p[null_free] = z * scales[null_free]
             return _eval_joint(p, iv_list, is_null=True)[0]
 
         # The profiled objective can be nearly zero for a noiseless visit pair.
         # A coarse forward difference biases its gradient at that minimum.
         res = minimize(fn, z0, method='L-BFGS-B', bounds=zb, jac='3-point',
                        options={'ftol': 1e-7, 'gtol': 1e-3, 'maxiter': 55})
-        pn = p0.copy(); pn[0] = 0.0; pn[1] = math.log(0.7); pn[null_free] = res.x * scales[null_free]
+        pn[null_free] = res.x * scales[null_free]
         return pn, *_eval_joint(pn, iv_list, is_null=True), bool(res.success or res.status == 0)
 
     p_init = np.zeros(n_par, float)
@@ -1330,7 +1357,7 @@ def fit_multiroll_kinematics_2d(
     p_n1, _, _, a_n1, b_n1, bkgs_n1, imgs_n1, coeffs_n1, _ = _fit_null_joint(inv_vars, p_init)
     iv_final = []
     for k, vis in enumerate(visits):
-        m_null = a_n1 * imgs_n1[k] + b_n1 * np.asarray(vis['continuum_template'], float) + bkgs_n1[k]
+        m_null = a_n1[k] * imgs_n1[k] + b_n1[k] * np.asarray(vis['continuum_template'], float) + bkgs_n1[k]
         if pixels[k].templates:
             m_null += pixels[k].contaminant_image(coeffs_n1[k], m_null.shape)
         variance = np.maximum(m_null, 0.0) + floors[k]
@@ -1342,16 +1369,22 @@ def fit_multiroll_kinematics_2d(
     p_null, q_null, chi2_null, a_null, b_null, bkgs_null, imgs_null, coeffs_null, ok_null = final_null
 
     zb_full = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in range(n_par)]
-    starts = []
-    for vs in (-180.0, 180.0):
-        ps = p_null.copy(); ps[0] = vs; ps[1] = math.log(0.7)
-        starts.append(ps)
 
     def fun_rot(z):
         return _eval_joint(z * scales, iv_final, is_null=False)[0]
 
     best_p, best_q, best_ok = p_null.copy(), q_null, ok_null
-    for ps in starts:
+    starts = (-180., 180.)
+    if independent_visit_amplitudes:
+        def probe_cost(velocity):
+            trial = p_null.copy()
+            trial[0] = np.clip(velocity, lo_b[0], hi_b[0])
+            return _eval_joint(trial, iv_final)[0]
+
+        starts = (min((-220., -100.), key=probe_cost), min((100., 220.), key=probe_cost))
+    for velocity in starts:
+        ps = p_null.copy()
+        ps[0] = velocity
         z0 = np.clip(ps / scales, [b[0] for b in zb_full], [b[1] for b in zb_full])
         res = minimize(fun_rot, z0, method='L-BFGS-B', bounds=zb_full, jac='3-point',
                        options={'ftol': 1e-7, 'gtol': 1e-3, 'maxiter': 60})
@@ -1363,6 +1396,7 @@ def fit_multiroll_kinematics_2d(
     q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot, coeffs_rot = _eval_joint(best_p, iv_final, is_null=False)
     if q_rot > q_null:
         best_p = p_null.copy()
+        best_ok = ok_null
         q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot, coeffs_rot = final_null[1:-1]
 
     vproj_fit, rt_fit, sigv_fit, lre_fit, dpa_fit, vsys_list = _unpack_shared(best_p)
@@ -1375,7 +1409,7 @@ def fit_multiroll_kinematics_2d(
 
     counts = [d.size if p.mask is None else int(p.mask.sum()) for d, p in zip(data_flats, pixels)]
     return {
-        'status': 'ok' if (best_ok and a_rot > 1e-10) else ('flat_velocity' if best_ok else 'fit_failed'),
+        'status': 'ok' if (best_ok and max(a_rot) > 1e-10) else ('flat_velocity' if best_ok else 'fit_failed'),
         'nuisance_mode': nuisance_mode,
         'n_visits': n_visits,
         'contaminant_amplitudes_per_visit': [c.tolist() for c in coeffs_rot],
@@ -1389,8 +1423,11 @@ def fit_multiroll_kinematics_2d(
         'sigma_v_km_s': sigv_fit,
         'gas_re_ratio': math.exp(lre_fit),
         'gas_pa_offset_deg': dpa_fit,
-        'line_amplitude': a_rot,
-        'continuum_amplitude': b_rot,
+        'line_amplitude': float(np.mean(a_rot)) if independent_visit_amplitudes else float(a_rot[0]),
+        'continuum_amplitude': float(np.mean(b_rot)) if independent_visit_amplitudes else float(b_rot[0]),
+        'line_amplitudes_per_visit': [float(a) for a in a_rot],
+        'continuum_amplitudes_per_visit': [float(b) for b in b_rot],
+        'independent_visit_amplitudes': bool(independent_visit_amplitudes),
         'background_offsets_e': bkgs_rot,
         'chi2_rot': chi2_rot,
         'chi2_null': chi2_null,

@@ -40,6 +40,11 @@ from .crowding import (
     build_contamination_mask, build_contaminant_slope_basis, extract_target_cutout_and_contaminants,
     fit_crowded_kinematics_2d, fit_crowded_multiroll_kinematics_2d,
 )
+from .forecast import (
+    LINE_BAND_SPECS, cosmo_distances_mpc, assign_tully_fisher_kinematics,
+    extract_cess_catalog_emission_population, fit_tully_fisher_relation,
+    compare_tully_fisher_bias, compute_survey_yield_forecast,
+)
 
 __all__ = [
     "CSSTChipGeometry", "CSSTFieldDistortion", "PolynomialGeometry", "load_chip_geometry",
@@ -61,4 +66,7 @@ __all__ = [
     "fit_kinematics_2d", "fit_multiroll_kinematics_2d", "score_kinematics_fit",
     "PointingSpec", "build_sky_catalog_from_cess",
     "build_dense_pointing_catalog_from_cess", "render_ccd_field", "write_ccd_field_fits",
+    "LINE_BAND_SPECS", "cosmo_distances_mpc", "assign_tully_fisher_kinematics",
+    "extract_cess_catalog_emission_population", "fit_tully_fisher_relation",
+    "compare_tully_fisher_bias", "compute_survey_yield_forecast",
 ]

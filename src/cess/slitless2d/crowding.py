@@ -305,6 +305,7 @@ def fit_crowded_multiroll_kinematics_2d(
 
     Each visit supplies the usual multiroll inputs and its own contaminant_templates
     and optional target_line_template. n_contaminants sums the input counts across visits.
+    Pass independent_visit_amplitudes=True to fit distinct target fluxes in each band.
     """
     prepared, counts = [], []
     for visit in visits:
