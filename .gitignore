@@ -14,6 +14,7 @@ __pycache__/
 /CESS_input/
 /CESS_output/
 /local_runs/
+/results/
 /*.hdf5
 /*.h5
 

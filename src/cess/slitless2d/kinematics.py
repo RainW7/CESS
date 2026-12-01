@@ -1,0 +1,1162 @@
+"""2D slitless galaxy rotation-curve recovery pipeline (forward modeling + PV extraction).
+
+Implements two complementary recovery methods for CSST slitless spectroscopy:
+1. ``extract_pv_curve``: model-independent row-by-row continuum subtraction and
+   sub-pixel dispersion centroid position-velocity (PV) curve extraction.
+2. ``fit_kinematics_2d`` & ``fit_multiroll_kinematics_2d``: continuous source-plane
+   forward-modeling joint inference of rotation curves with:
+   - free continuous signed projected velocity Vproj = Vmax * sin(i) and Rt,
+   - free systemic velocity v_sys (wavelength zero-point / redshift offset),
+   - free intrinsic gas velocity dispersion sigma_v,
+   - optional imaging-prior-constrained gas morphology (Re_gas, PA_gas),
+   - multi-line complex support (e.g. Halpha + [N II] 6548/6583, [O III] + Hbeta),
+   - unbiased two-stage IRLS model-variance weighting (eliminating Mighell
+     single-pixel noise bias while keeping exact nested null/rotating chi2),
+   - Gauss-Newton / Hessian covariance uncertainties on V(2 Re), Vproj, Rt, and
+     the full projected rotation curve V(R).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import math
+import time
+
+import numpy as np
+from numpy.polynomial.hermite import hermgauss
+from scipy.fft import irfft2, next_fast_len, rfft2
+from scipy.ndimage import gaussian_filter
+from scipy.optimize import minimize
+from scipy.special import ndtr
+
+from .models import LinearGeometry
+
+from .source import (
+    C_KMS,
+    HC_ERG_A,
+    Component,
+    EmissionLine,
+    Rotation,
+    Sampling,
+    Sersic,
+    make_line_complex_components,
+    render_component,
+    _adaptive_psf_samples,
+    _KernelCanvas,
+    _deposit_bilinear,
+    _detector_kernel,
+)
+
+
+def _rotation_curve_eval(radius, vproj, rt, profile='arctan'):
+    x = radius / rt
+    if profile == 'arctan':
+        return (2.0 / np.pi) * vproj * np.arctan(x)
+    if profile == 'tanh':
+        return vproj * np.tanh(x)
+    if profile == 'exponential':
+        return vproj * (1.0 - np.exp(-x))
+    return vproj * x / np.sqrt(1.0 + x * x)
+
+
+class FastMultiLineRenderer:
+    """Fast vectorized source-plane renderer for single or blended emission lines.
+
+    Handles arbitrary linear trace slopes (including official csst_msc_sim v3.0
+    slopes ~0.017-0.029) accurately by either analytical dispersion folding
+    (when trace tilt * line width is negligible) or vectorized Gauss-Hermite
+    quadrature along velocity dispersion. Supports arbitrary continuous shifts
+    in (vproj, rt, v_sys, sigma_v, log_re_ratio, delta_pa_deg).
+    """
+
+    def __init__(
+        self,
+        *,
+        base_morphology: Sersic,
+        line_wavelengths_A: tuple[float, ...],
+        line_relative_fluxes: tuple[float, ...],
+        reference_flux_erg_cm2_s: float,
+        order,
+        source_xy: tuple[float, float],
+        shape_yx: tuple[int, int],
+        origin_xy: tuple[int, int],
+        area_cm2: float,
+        total_time_s: float,
+        rotation_profile: str = 'arctan',
+        radial_order: int = 32,
+        azimuthal_order: int = 64,
+        cutoff_re: float = 7.0,
+        line_gh_order: int = 5,
+        field_distortion=None,
+        order_num: int | None = None,
+    ):
+        self.base_morphology = base_morphology
+        self.line_waves = np.asarray(line_wavelengths_A, float)
+        self.line_rel_flux = np.asarray(line_relative_fluxes, float)
+        self._nii_lines = np.zeros(len(self.line_waves), dtype=bool)
+        if len(self.line_waves) == 3:
+            for i, rest in ((0, 6548.05), (2, 6583.45)):
+                self._nii_lines[i] = abs(self.line_waves[1] - 6562.8*self.line_waves[i]/rest) < 15.
+        self.ref_flux = float(reference_flux_erg_cm2_s)
+        self.order = order
+        self.source_xy = tuple(float(v) for v in source_xy)
+        self.shape_yx = tuple(int(v) for v in shape_yx)
+        self.origin_xy = tuple(int(v) for v in origin_xy)
+        self.area_cm2 = float(area_cm2)
+        self.total_time_s = float(total_time_s)
+        self.rotation_profile = rotation_profile
+
+        self.order_num = getattr(order, 'order', 1) if order_num is None else order_num
+        self._jacobian = (None if field_distortion is None else
+                          field_distortion.jacobian_and_shear(*source_xy)['jacobian'])
+        self._is_non_gaussian = getattr(order.optics, 'is_non_gaussian', False)
+        self._psf_kernels = []
+        self._detector_kernels = []
+        if self._is_non_gaussian:
+            kernels = [order.optics.kernel_2d(w, source_xy=source_xy, order=self.order_num, oversamp=2)
+                       for w in self.line_waves]
+            self._psf_kernels = [k.with_pixel_response().image for k in kernels]
+            self._detector_kernels = [_detector_kernel(k, 2) for k in self._psf_kernels]
+            # Only the valid linear convolution is needed. Circular wraparound
+            # resides entirely in the discarded exterior halo. All lines can
+            # share one inverse transform, with fixed kernel transforms cached.
+            self._transfers = []
+            if len(kernels) > 1:
+                kh, kw = np.max([k.shape for k in self._detector_kernels], axis=0)
+                self._halo = (kh//2+2, kw//2+2)
+                self._subshape = tuple(next_fast_len(2*(n-1)+k+4, real=True)
+                                       for n, k in zip(self.shape_yx, (kh, kw)))
+                for k in self._detector_kernels:
+                    padded = np.zeros(self._subshape)
+                    padded[:k.shape[0], :k.shape[1]] = k
+                    centered = np.roll(padded, (-(k.shape[0]//2), -(k.shape[1]//2)), axis=(0, 1))
+                    self._transfers.append(rfft2(centered))
+            psf_sig = min(kernels[0].effective_sigma_pix())
+        else:
+            psf_sig = float(min(order.optics.sigma(self.line_waves[0])))
+        sampling = Sampling(radial_order=radial_order, azimuthal_order=azimuthal_order,
+                            cutoff_re=cutoff_re)
+        # Orient the unit disk at render time. The physical base Re sets the
+        # ring density, while radius and velocities remain in the intrinsic frame.
+        re0 = base_morphology.re_pixel
+        dx, dy, self.w, radii, self.cp, _ = _adaptive_psf_samples(
+            replace(base_morphology, pa_deg=0.), sampling, psf_sig, self._is_non_gaussian)
+        self.u, self.v, self.r = dx/re0, dy/re0, radii/re0
+
+        self.x_edges = np.arange(self.shape_yx[1] + 1, dtype=float) - 0.5
+        self.y_edges = np.arange(self.shape_yx[0] + 1, dtype=float) - 0.5
+        self.x_anchor = self.source_xy[0] - self.origin_xy[0]
+        self.y_anchor = self.source_xy[1] - self.origin_xy[1]
+
+        # Precompute photon factors per line at unit reference flux
+        self.line_factors = (
+            self.ref_flux * self.line_rel_flux * self.line_waves / HC_ERG_A
+            * self.area_cm2 * self.total_time_s
+        )
+        # Precompute Gauss-Hermite nodes for tilted traces
+        ghx, ghw = hermgauss(line_gh_order)
+        self.ghx = ghx * np.sqrt(2.0)
+        self.ghw = ghw / np.sqrt(np.pi)
+        if self._is_non_gaussian:
+            # Flux per spatial and Hermite node is independent of the fitted velocities.
+            weights = self.line_factors[:, None, None] * self.w[None, None, :]
+            self._packet_rates = (weights, weights*self.ghw[None, :, None])
+        self._geom_scale = abs(order.geometry.dlambda_dp) * math.sqrt(1.0 + order.geometry.slope ** 2)
+        self._affine_lines = []
+        if self._is_non_gaussian and isinstance(order.geometry, LinearGeometry):
+            geom = order.geometry
+            scale = geom.dlambda_dp * np.hypot(1., geom.slope)
+            for w in self.line_waves:
+                x, y, _ = geom.offsets(w)
+                bounds = np.sort((np.asarray(geom.dx_range)-x) * (scale/w))
+                self._affine_lines.append((2*x, 2*y, 2*w/scale, 2*w*geom.slope/scale,
+                                           bounds, (order.response.wave_A-w)/w))
+
+
+    def render(
+        self,
+        *,
+        vproj_km_s: float,
+        rt_pixel: float,
+        v_sys_km_s: float = 0.0,
+        sigma_v_km_s: float = 30.0,
+        log_re_ratio: float = 0.0,
+        delta_pa_deg: float = 0.0,
+        nii_scale: float = 1.0,
+    ) -> np.ndarray:
+        """Render the 2D expected electron image for the emission line(s)."""
+        re = self.base_morphology.re_pixel * math.exp(log_re_ratio)
+        phi = math.radians(self.base_morphology.pa_deg + delta_pa_deg)
+        c_p, s_p = math.cos(phi), math.sin(phi)
+        dx = re * (self.u * c_p - self.v * s_p)
+        dy = re * (self.u * s_p + self.v * c_p)
+
+        if self._jacobian is not None:
+            j = self._jacobian
+            dx, dy = j[0, 0]*dx + j[0, 1]*dy, j[1, 0]*dx + j[1, 1]*dy
+
+        if vproj_km_s == 0.0:
+            v_rot = np.zeros_like(self.r)
+        else:
+            v_rot = _rotation_curve_eval(self.r * re, vproj_km_s, rt_pixel, self.rotation_profile) * self.cp
+        v_los = v_rot + v_sys_km_s
+
+        if self._is_non_gaussian:
+            return self._render_kernels(dx, dy, v_los, sigma_v_km_s, nii_scale)
+
+        o = self.order
+        slope = o.geometry.slope
+        use_analytic_sigma_v = False
+        if isinstance(o.geometry, LinearGeometry) and not self._is_non_gaussian:
+            max_disp_pix = self.line_waves.max()*sigma_v_km_s / (C_KMS*self._geom_scale)
+            use_analytic_sigma_v = abs(slope)*max_disp_pix < .03
+
+        out = np.zeros(self.shape_yx, dtype=float)
+        resp_w = o.response.wave_A
+        resp_e = o.response.efficiency
+        w_lo, w_hi = resp_w[0], resp_w[-1]
+
+        for idx_line, (w0, factor0) in enumerate(zip(self.line_waves, self.line_factors)):
+            factor = factor0 * (nii_scale if self._nii_lines[idx_line] else 1.)
+            if factor <= 0.0:
+                continue
+            sx_opt, sy_opt = o.optics.sigma(w0)
+            if use_analytic_sigma_v:
+                wave = w0 * (1.0 + v_los / C_KMS)
+                tx, ty, valid = o.geometry.offsets(wave)
+                ok = valid & (wave >= w_lo) & (wave <= w_hi)
+                if not np.any(ok):
+                    continue
+                w_ok = wave[ok]
+                d_pix = w_ok * sigma_v_km_s / C_KMS / self._geom_scale
+                sx = np.sqrt(sx_opt * sx_opt + d_pix * d_pix)
+                sy = np.sqrt(sy_opt * sy_opt + (d_pix * slope) ** 2)
+                cx = self.x_anchor + dx[ok] + tx[ok]
+                cy = self.y_anchor + dy[ok] + ty[ok]
+                amp = self.w[ok] * factor * np.interp(w_ok, resp_w, resp_e)
+                px = np.diff(ndtr((self.x_edges[None, :] - cx[:, None]) / sx[:, None]), axis=1)
+                py = np.diff(ndtr((self.y_edges[None, :] - cy[:, None]) / sy[:, None]), axis=1)
+                out += py.T @ (amp[:, None] * px)
+            else:
+                for gx, gw in zip(self.ghx, self.ghw):
+                    wave = w0 * (1.0 + v_los / C_KMS) * (1.0 + gx * sigma_v_km_s / C_KMS)
+                    tx, ty, valid = o.geometry.offsets(wave)
+                    ok = valid & (wave >= w_lo) & (wave <= w_hi)
+                    if not np.any(ok):
+                        continue
+                    cx = self.x_anchor + dx[ok] + tx[ok]
+                    cy = self.y_anchor + dy[ok] + ty[ok]
+                    amp = self.w[ok] * factor * gw * np.interp(wave[ok], resp_w, resp_e)
+                    px = np.diff(ndtr((self.x_edges[None, :] - cx[:, None]) / sx_opt), axis=1)
+                    py = np.diff(ndtr((self.y_edges[None, :] - cy[:, None]) / sy_opt), axis=1)
+                    out += py.T @ (amp[:, None] * px)
+        return out
+
+
+    def _render_kernels(self, dx, dy, velocity, sigma_v, nii_scale):
+        """Exact Hermite packet shifts and the valid part of each 2x convolution."""
+        doppler = (1 + velocity/C_KMS)[None, :]
+        rates = self._packet_rates[int(sigma_v > 0)]
+        if sigma_v > 0:
+            doppler = doppler * (1 + self.ghx[:, None]*(sigma_v/C_KMS))
+        resp = self.order.response
+        source_x = dx + self.x_anchor
+        source_y = dy + self.y_anchor
+        if not self._transfers:
+            wave = self.line_waves[0]*doppler
+            tx, ty, valid = self.order.geometry.offsets(wave)
+            amp = rates[0]*np.interp(wave, resp.wave_A, resp.efficiency, left=0., right=0.)
+            canvas = _KernelCanvas(self.shape_yx, (0, 0), self._detector_kernels[0])
+            canvas.deposit(source_x + tx, source_y + ty, amp*valid)
+            return canvas.detector_image()
+        hy, hx = self._halo
+        source_x = 2*source_x + hx
+        source_y = 2*source_y + hy
+        combined = np.zeros_like(self._transfers[0])
+        geom = self.order.geometry
+        shift = doppler - 1.
+        shift_min, shift_max = shift.min(), shift.max()
+        for idx, w0 in enumerate(self.line_waves):
+            # An affine trace and a linearly interpolated response can both be
+            # evaluated directly in fractional wavelength shift for every node.
+            if self._affine_lines:
+                x0, y0, xrate, yrate, bounds, response_shift = self._affine_lines[idx]
+                x = (source_x + x0) + xrate*shift
+                y = (source_y + y0) + yrate*shift
+                amp = np.interp(shift, response_shift, resp.efficiency, left=0., right=0.)
+                if shift_min <= bounds[0] or shift_max >= bounds[1]:
+                    amp *= geom.offsets(w0*doppler)[2]
+            else:
+                wave = doppler * w0
+                tx, ty, valid = geom.offsets(wave)
+                x, y = source_x + 2*tx, source_y + 2*ty
+                amp = np.interp(wave, resp.wave_A, resp.efficiency, left=0., right=0.) * valid
+            amp *= rates[idx]
+            if self._nii_lines[idx] and nii_scale != 1:
+                amp *= max(0., nii_scale)
+            # The guard cells lie outside every detector pixel's PSF support.
+            np.clip(x, 0, self._subshape[1]-2, out=x)
+            np.clip(y, 0, self._subshape[0]-2, out=y)
+            grid = np.zeros(self._subshape)
+            _deposit_bilinear(grid, x, y, amp, interior=True)
+            combined += rfft2(grid) * self._transfers[idx]
+        ny, nx = self.shape_yx
+        conv = irfft2(combined, s=self._subshape)
+        return np.maximum(0., conv[hy:hy+2*ny:2, hx:hx+2*nx:2])
+
+
+def extract_pv_curve(
+    observed_minus_bkg: np.ndarray,
+    variance: np.ndarray,
+    *,
+    line_center_xy_local: tuple[float, float],
+    wavelength_A: float,
+    dlambda_dp: float,
+    trace_slope: float = 0.0,
+    continuum_model: np.ndarray | None = None,
+    line_half_width_pix: int = 12,
+    sideband_gap_pix: int = 3,
+    sideband_width_pix: int = 8,
+    min_row_snr: float = 2.5,
+):
+    """Model-independent row-by-row Position-Velocity (PV) centroid extraction.
+
+    Subtracts local continuum (either an explicit ``continuum_model`` or left/right
+    spectral sidebands), then fits a weighted 1D Gaussian + linear baseline
+    ``A * exp(-0.5 * ((x - mu)/sig)^2) + c0 + c1 * (x - xc0)`` to each
+    cross-dispersion row y. Including the linear baseline ``c1`` removes tilted
+    continuum ramps introduced by CSST's nonzero trace slope (dy/dx ~ 0.017-0.029)
+    and eliminates hard-window clipping bias on extended disks.
+    """
+    from scipy.optimize import least_squares
+
+    data = np.asarray(observed_minus_bkg, float)
+    if continuum_model is not None:
+        data = data - np.asarray(continuum_model, float)
+    var = np.asarray(variance, float)
+    ny, nx = data.shape
+    xc0, yc0 = float(line_center_xy_local[0]), float(line_center_xy_local[1])
+    ix0 = int(round(xc0))
+
+    max_hw = max(5, min(int(line_half_width_pix), (nx - 6) // 2))
+    lo = max(0, ix0 - max_hw)
+    hi = min(nx, ix0 + max_hw + 1)
+    l_sb0 = max(0, lo - sideband_gap_pix - sideband_width_pix)
+    l_sb1 = max(0, lo - sideband_gap_pix)
+    r_sb0 = min(nx, hi + sideband_gap_pix)
+    r_sb1 = min(nx, hi + sideband_gap_pix + sideband_width_pix)
+
+    x_win = np.arange(lo, hi, dtype=float)
+    x_rel = x_win - xc0
+    disp_scale = float(dlambda_dp) * math.sqrt(1.0 + float(trace_slope) ** 2)
+    kms_per_pix = C_KMS * disp_scale / float(wavelength_A)
+
+    y_off, x_cent, x_err, v_raw, v_err, row_snr, row_flux = [], [], [], [], [], [], []
+    for iy in range(ny):
+        if continuum_model is not None:
+            cont_row = np.zeros_like(x_win)
+            sb_var = 0.0
+        else:
+            sb_x, sb_y = [], []
+            if l_sb1 > l_sb0:
+                sb_x.append(0.5 * (l_sb0 + l_sb1 - 1))
+                sb_y.append(float(np.median(data[iy, l_sb0:l_sb1])))
+            if r_sb1 > r_sb0:
+                sb_x.append(0.5 * (r_sb0 + r_sb1 - 1))
+                sb_y.append(float(np.median(data[iy, r_sb0:r_sb1])))
+            if len(sb_x) == 2 and sb_x[1] > sb_x[0]:
+                cont_row = sb_y[0] + (sb_y[1] - sb_y[0]) * (x_win - sb_x[0]) / (sb_x[1] - sb_x[0])
+                n_sb = max(1, (l_sb1 - l_sb0) + (r_sb1 - r_sb0))
+                sb_var = float(np.mean(np.concatenate([var[iy, l_sb0:l_sb1], var[iy, r_sb0:r_sb1]]))) / n_sb
+            elif len(sb_x) == 1:
+                cont_row = np.full_like(x_win, sb_y[0])
+                sb_var = float(np.mean(var[iy, lo:hi])) / max(1, sideband_width_pix)
+            else:
+                cont_row = np.zeros_like(x_win)
+                sb_var = 0.0
+
+        f_row = data[iy, lo:hi] - cont_row
+        v_row = np.maximum(var[iy, lo:hi] + sb_var, 1e-6)
+        f_sum = float(np.sum(f_row))
+        f_err = math.sqrt(float(np.sum(v_row)))
+        snr = f_sum / f_err
+        if snr < min_row_snr or f_sum <= 0.0:
+            continue
+
+        inv_sig = 1.0 / np.sqrt(v_row)
+        peak_init = max(float(np.max(f_row)), 1.0)
+        sig_init = max(1.5, min(6.0, float(f_sum / (math.sqrt(2.0 * math.pi) * peak_init))))
+        bg_init = float(0.5 * (f_row[0] + f_row[-1])) if len(f_row) >= 5 else 0.0
+        sl_init = float((f_row[-1] - f_row[0]) / max(x_win[-1] - x_win[0], 1.0)) if len(f_row) >= 5 else 0.0
+
+        def _resid(p):
+            amp, mu, sig, c0, c1 = p
+            model = amp * np.exp(-0.5 * ((x_win - mu) / sig) ** 2) + c0 + c1 * x_rel
+            return (model - f_row) * inv_sig
+
+        try:
+            res = least_squares(
+                _resid,
+                x0=[peak_init, xc0, sig_init, bg_init, sl_init],
+                bounds=(
+                    [0.0, max(lo + 0.5, xc0 - 5.0), 0.7, -np.inf, -np.inf],
+                    [np.inf, min(hi - 1.5, xc0 + 5.0), max(8.0, float(max_hw)), np.inf, np.inf],
+                ),
+                max_nfev=100,
+            )
+            xc = float(res.x[1])
+            jtj = res.jac.T @ res.jac
+            try:
+                cov_g = np.linalg.inv(jtj + np.diag([1e-12] * 5))
+                xc_var = max(float(cov_g[1, 1]), 1e-6)
+            except np.linalg.LinAlgError:
+                xc_var = (float(res.x[2]) / max(snr, 1.0)) ** 2
+        except Exception:
+            pos = np.maximum(f_row, 0.0)
+            p_sum = float(np.sum(pos))
+            if p_sum <= 0.0:
+                continue
+            xc = float(np.sum(x_win * pos) / p_sum)
+            xc_var = float(np.sum(((x_win - xc) ** 2) * v_row)) / (p_sum ** 2)
+
+        dy_row = iy - yc0
+        dx_meas = xc - xc0
+        y_off.append(dy_row)
+        x_cent.append(xc)
+        x_err.append(math.sqrt(max(xc_var, 1e-12)))
+        v_raw.append(dx_meas * kms_per_pix)
+        v_err.append(math.sqrt(max(xc_var, 1e-12)) * abs(kms_per_pix))
+        row_snr.append(snr)
+        row_flux.append(f_sum)
+
+    y_arr = np.asarray(y_off, float)
+    v_arr = np.asarray(v_raw, float)
+    ve_arr = np.asarray(v_err, float)
+    snr_arr = np.asarray(row_snr, float)
+    f_arr = np.asarray(row_flux, float)
+
+    if len(y_arr) >= 2:
+        w_fit = 1.0 / np.maximum(ve_arr ** 2, 1.0)
+        s0 = float(np.sum(w_fit))
+        sy = float(np.sum(w_fit * y_arr))
+        syy = float(np.sum(w_fit * y_arr * y_arr))
+        sv = float(np.sum(w_fit * v_arr))
+        syv = float(np.sum(w_fit * y_arr * v_arr))
+        det = s0 * syy - sy * sy
+        if det > 1e-12:
+            v_sys_est = (syy * sv - sy * syv) / det
+            slope_est = (s0 * syv - sy * sv) / det
+            slope_err = math.sqrt(s0 / det)
+        else:
+            v_sys_est, slope_est, slope_err = float(np.median(v_arr)), 0.0, np.nan
+    elif len(y_arr) == 1:
+        v_sys_est, slope_est, slope_err = float(v_arr[0]), 0.0, np.nan
+    else:
+        v_sys_est, slope_est, slope_err = 0.0, 0.0, np.nan
+
+    return {
+        'y_offset_pix': y_arr,
+        'x_centroid_pix': np.asarray(x_cent, float),
+        'x_centroid_err_pix': np.asarray(x_err, float),
+        'v_los_raw_km_s': v_arr,
+        'v_los_centered_km_s': v_arr - v_sys_est,
+        'v_err_km_s': ve_arr,
+        'row_snr': snr_arr,
+        'row_flux_e': f_arr,
+        'v_sys_est_km_s': float(v_sys_est),
+        'pv_slope_km_s_per_pix': float(slope_est),
+        'pv_slope_err_km_s_per_pix': float(slope_err),
+        'kms_per_pix': float(kms_per_pix),
+    }
+
+
+def _profile_amplitudes(data_flat, line_flat, cont_flat, inv_var_flat, fit_bkg=True):
+    """Exact 2-variable NNLS for (a_line >= 0, a_cont >= 0) with optional free background."""
+    w = inv_var_flat
+    if fit_bkg:
+        wsum = float(np.sum(w))
+        ym = float((data_flat @ w) / wsum)
+        lm = float((line_flat @ w) / wsum)
+        cm = float((cont_flat @ w) / wsum)
+        yc = data_flat - ym
+        lc = line_flat - lm
+        cc = cont_flat - cm
+    else:
+        ym = lm = cm = 0.0
+        yc, lc, cc = data_flat, line_flat, cont_flat
+
+    yy = float(yc @ (w * yc))
+    ll = float(lc @ (w * lc))
+    cc2 = float(cc @ (w * cc))
+    lc_dot = float(lc @ (w * cc))
+    ly = float(lc @ (w * yc))
+    cy = float(cc @ (w * yc))
+
+    cands = [
+        (0.0, 0.0),
+        (max(ly / ll, 0.0) if ll > 1e-300 else 0.0, 0.0),
+        (0.0, max(cy / cc2, 0.0) if cc2 > 1e-300 else 0.0),
+    ]
+    det = ll * cc2 - lc_dot * lc_dot
+    if det > max(ll * cc2, 1e-300) * 1e-12:
+        a = (ly * cc2 - cy * lc_dot) / det
+        b = (cy * ll - ly * lc_dot) / det
+        if a >= 0.0 and b >= 0.0:
+            cands.append((a, b))
+
+    best_chi2 = math.inf
+    best_ab = (0.0, 0.0)
+    for a, b in cands:
+        chi2 = yy + a * a * ll + b * b * cc2 + 2.0 * a * b * lc_dot - 2.0 * a * ly - 2.0 * b * cy
+        if chi2 < best_chi2:
+            best_chi2 = chi2
+            best_ab = (a, b)
+    a, b = best_ab
+    bkg = ym - a * lm - b * cm
+    return max(0.0, float(best_chi2)), float(a), float(b), float(bkg)
+
+
+# Default realistic physical priors (in parameter units)
+DEFAULT_PRIORS = {
+    'vproj_bounds': (-450.0, 450.0),
+    'log_rt_over_re_bounds': (math.log(0.20), math.log(3.0)),
+    'log_rt_over_re_prior_center': math.log(0.70),
+    'log_rt_over_re_prior_sigma': 0.85,  # weak physical disk prior; set None/inf for flat
+    'v_sys_bounds': (-350.0, 350.0),
+    'v_sys_prior_sigma': np.inf,  # flat on systemic velocity / wavelength zero point
+    'sigma_v_bounds': (5.0, 150.0),
+    'sigma_v_prior_center': 35.0,
+    'sigma_v_prior_sigma': 40.0,
+    'log_re_ratio_bounds': (math.log(0.55), math.log(1.80)),
+    'log_re_ratio_prior_sigma': 0.25,  # ~25% gas vs stellar continuum Re prior
+    'delta_pa_bounds': (-35.0, 35.0),
+    'delta_pa_prior_sigma': 10.0,  # ~10 deg gas vs stellar PA prior from CSST 0.15" imaging
+}
+
+
+def fit_kinematics_2d(
+    observed_minus_bkg: np.ndarray,
+    *,
+    background_e: float,
+    read_noise_e: float,
+    renderer: FastMultiLineRenderer,
+    continuum_template: np.ndarray,
+    nuisance_mode: str = 'realistic',
+    priors: dict | None = None,
+    curve_radii_over_re: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0),
+    compute_covariance: bool = True,
+    use_irls: bool = True,
+    rt_prior: bool = False,
+):
+    """Continuous 2D forward-modeling fit of a rotating disk emission line.
+
+    Parameters
+    ----------
+    observed_minus_bkg : 2D ndarray
+        Background-subtracted science stamp (electrons/pixel).
+    background_e, read_noise_e : float
+        Public sky+dark background (e-/pix) and effective read noise (e-/pix).
+    renderer : FastMultiLineRenderer
+        Source-plane emission-line renderer built from public morphology & order.
+    continuum_template : 2D ndarray
+        Unit-normalized continuum model image on the same stamp.
+    nuisance_mode : {'realistic', 'free_kinematics', 'oracle_fixed'}
+        - ``realistic``: frees (vproj, log_rt, v_sys, sigma_v, log_re_ratio, delta_pa).
+        - ``free_kinematics``: frees (vproj, log_rt, v_sys, sigma_v); morphology fixed.
+        - ``oracle_fixed``: frees only (vproj, log_rt) (v1 comparison baseline).
+    rt_prior : bool
+        If True, applies weak Gaussian prior on log(Rt/Re); default False (flat).
+    """
+    t0 = time.perf_counter()
+    data = np.asarray(observed_minus_bkg, float)
+    cont = np.asarray(continuum_template, float)
+    if data.shape != renderer.shape_yx or cont.shape != renderer.shape_yx:
+        raise ValueError('data, continuum_template, and renderer shapes must match')
+    var_floor = float(background_e) + float(read_noise_e) ** 2
+    if var_floor <= 0:
+        raise ValueError('background_e + read_noise_e^2 must be positive')
+
+    cfg = dict(DEFAULT_PRIORS)
+    if priors:
+        cfg.update(priors)
+    if not rt_prior:
+        cfg['log_rt_over_re_prior_sigma'] = np.inf
+
+    # Stage 1 variance: lightly smoothed public data prevents single-pixel Mighell bias
+    smooth_sig = np.maximum(gaussian_filter(data, sigma=1.0), 0.0)
+    var1 = smooth_sig + var_floor
+
+    data_flat = data.ravel()
+    cont_flat = cont.ravel()
+    re0 = renderer.base_morphology.re_pixel
+
+    # Parameter vector schema per nuisance_mode
+    if nuisance_mode == 'realistic':
+        # [vproj, log_rt_over_re, v_sys, sigma_v, log_re_ratio, delta_pa]
+        param_names = ('vproj_km_s', 'log_rt_over_re', 'v_sys_km_s', 'sigma_v_km_s', 'log_re_ratio', 'delta_pa_deg')
+        bounds = [
+            cfg['vproj_bounds'], cfg['log_rt_over_re_bounds'], cfg['v_sys_bounds'],
+            cfg['sigma_v_bounds'], cfg['log_re_ratio_bounds'], cfg['delta_pa_bounds'],
+        ]
+        scales = np.array([150.0, 0.7, 80.0, 35.0, 0.25, 10.0])
+        null_free = [2, 3, 4, 5]
+    elif nuisance_mode == 'free_kinematics':
+        param_names = ('vproj_km_s', 'log_rt_over_re', 'v_sys_km_s', 'sigma_v_km_s')
+        bounds = [cfg['vproj_bounds'], cfg['log_rt_over_re_bounds'], cfg['v_sys_bounds'], cfg['sigma_v_bounds']]
+        scales = np.array([150.0, 0.7, 80.0, 35.0])
+        null_free = [2, 3]
+    elif nuisance_mode == 'oracle_fixed':
+        param_names = ('vproj_km_s', 'log_rt_over_re')
+        bounds = [cfg['vproj_bounds'], cfg['log_rt_over_re_bounds']]
+        scales = np.array([150.0, 0.7])
+        null_free = []
+    else:
+        raise ValueError(f'Unknown nuisance_mode {nuisance_mode!r}')
+
+    n_par = len(param_names)
+    lo_b = np.array([b[0] for b in bounds], float)
+    hi_b = np.array([b[1] for b in bounds], float)
+
+    def _unpack(p):
+        vproj = float(p[0])
+        rt = re0 * math.exp(float(p[1]))
+        v_sys = float(p[2]) if n_par > 2 else 0.0
+        sig_v = float(p[3]) if n_par > 3 else 30.0
+        lre = float(p[4]) if n_par > 4 else 0.0
+        dpa = float(p[5]) if n_par > 5 else 0.0
+        return vproj, rt, v_sys, sig_v, lre, dpa
+
+    def _penalty(p, *, is_null=False):
+        pen = 0.0
+        if not is_null and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
+            pen += ((p[1] - cfg['log_rt_over_re_prior_center']) / cfg['log_rt_over_re_prior_sigma']) ** 2
+        if n_par > 2 and np.isfinite(cfg['v_sys_prior_sigma']):
+            pen += (p[2] / cfg['v_sys_prior_sigma']) ** 2
+        if n_par > 3 and np.isfinite(cfg['sigma_v_prior_sigma']):
+            pen += ((p[3] - cfg['sigma_v_prior_center']) / cfg['sigma_v_prior_sigma']) ** 2
+        if n_par > 4 and np.isfinite(cfg['log_re_ratio_prior_sigma']):
+            pen += (p[4] / cfg['log_re_ratio_prior_sigma']) ** 2
+        if n_par > 5 and np.isfinite(cfg['delta_pa_prior_sigma']):
+            pen += (p[5] / cfg['delta_pa_prior_sigma']) ** 2
+        return float(pen)
+
+    def _eval_obj(p, inv_var_flat, *, is_null=False):
+        vproj, rt, v_sys, sig_v, lre, dpa = _unpack(p)
+        img = renderer.render(
+            vproj_km_s=0.0 if is_null else vproj,
+            rt_pixel=rt,
+            v_sys_km_s=v_sys,
+            sigma_v_km_s=sig_v,
+            log_re_ratio=lre,
+            delta_pa_deg=dpa,
+        )
+        chi2, a, b, bkg = _profile_amplitudes(data_flat, img.ravel(), cont_flat, inv_var_flat, fit_bkg=True)
+        q = chi2 + _penalty(p, is_null=is_null)
+        return q, chi2, a, b, bkg, img
+
+    def _fit_null(inv_var_flat, p0_full):
+        if not null_free:
+            p_null = p0_full.copy()
+            p_null[0] = 0.0
+            p_null[1] = math.log(0.7)
+            q, chi2, a, b, bkg, img = _eval_obj(p_null, inv_var_flat, is_null=True)
+            return p_null, q, chi2, a, b, bkg, img, True
+        z0 = p0_full[null_free] / scales[null_free]
+        zb = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in null_free]
+
+        def fun_null(z):
+            p = p0_full.copy()
+            p[0] = 0.0
+            p[1] = math.log(0.7)
+            p[null_free] = z * scales[null_free]
+            return _eval_obj(p, inv_var_flat, is_null=True)[0]
+
+        res = minimize(fun_null, z0, method='L-BFGS-B', bounds=zb,
+                       options={'ftol': 1e-7, 'gtol': 1e-3, 'eps': 1e-3, 'maxiter': 55})
+        p_null = p0_full.copy()
+        p_null[0] = 0.0
+        p_null[1] = math.log(0.7)
+        p_null[null_free] = res.x * scales[null_free]
+        q, chi2, a, b, bkg, img = _eval_obj(p_null, inv_var_flat, is_null=True)
+        return p_null, q, chi2, a, b, bkg, img, bool(res.success or res.status == 0)
+
+    # Initial neutral vector
+    p_init = np.zeros(n_par, float)
+    p_init[1] = math.log(0.7)
+    if n_par > 3:
+        p_init[3] = cfg['sigma_v_prior_center']
+
+    # Step 1: Fit null model under stage-1 smoothed variance, then build unbiased model variance!
+    p_null1, q_null1, chi2_null1, a_n1, b_n1, bkg_n1, img_n1, ok_n1 = _fit_null(1.0 / var1.ravel(), p_init)
+    if use_irls:
+        model_null1 = a_n1 * img_n1 + b_n1 * cont + bkg_n1
+        var_final = np.maximum(model_null1, 0.0) + var_floor
+        inv_var = 1.0 / var_final.ravel()
+        # Refit null under unbiased fixed model variance so nested comparison is exact!
+        p_null, q_null, chi2_null, a_null, b_null, bkg_null, img_null, ok_null = _fit_null(inv_var, p_null1)
+    else:
+        var_final = var1
+        inv_var = 1.0 / var_final.ravel()
+        p_null, q_null, chi2_null, a_null, b_null, bkg_null, img_null, ok_null = (
+            p_null1, q_null1, chi2_null1, a_n1, b_n1, bkg_n1, img_n1, ok_n1
+        )
+
+    # Step 2: Multi-start continuous rotating fit (symmetric signed starts + nested null baseline)
+    zb_full = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in range(n_par)]
+    neg_probes = []
+    for v_probe in (-220.0, -100.0):
+        pp = p_null.copy(); pp[0] = v_probe; pp[1] = math.log(0.7)
+        neg_probes.append((_eval_obj(pp, inv_var, is_null=False)[0], v_probe))
+    pos_probes = []
+    for v_probe in (100.0, 220.0):
+        pp = p_null.copy(); pp[0] = v_probe; pp[1] = math.log(0.7)
+        pos_probes.append((_eval_obj(pp, inv_var, is_null=False)[0], v_probe))
+    starts = []
+    for v_start in (min(neg_probes)[1], min(pos_probes)[1]):
+        ps = p_null.copy()
+        ps[0] = v_start
+        ps[1] = math.log(0.7)
+        starts.append(ps)
+
+    def fun_rot(z):
+        p = z * scales
+        return _eval_obj(p, inv_var, is_null=False)[0]
+
+    best_p = p_null.copy()
+    best_q = q_null
+    best_ok = ok_null
+    for ps in starts:
+        z0 = np.clip(ps / scales, [b[0] for b in zb_full], [b[1] for b in zb_full])
+        res = minimize(fun_rot, z0, method='L-BFGS-B', bounds=zb_full,
+                       options={'ftol': 1e-7, 'gtol': 1e-3, 'eps': 1e-3, 'maxiter': 55})
+        cand_p = res.x * scales
+        cand_q = float(res.fun)
+        if cand_q < best_q:
+            best_q = cand_q
+            best_p = cand_p
+            best_ok = True
+
+    q_rot, chi2_rot, a_rot, b_rot, bkg_rot, img_rot = _eval_obj(best_p, inv_var, is_null=False)
+    # Protect exact nesting
+    if q_rot > q_null:
+        best_p = p_null.copy()
+        q_rot, chi2_rot, a_rot, b_rot, bkg_rot, img_rot = q_null, chi2_null, a_null, b_null, bkg_null, img_null
+
+    vproj_fit, rt_fit, vsys_fit, sigv_fit, lre_fit, dpa_fit = _unpack(best_p)
+    delta_q = max(0.0, float(q_null - q_rot))
+    radii_pix = re0 * np.asarray(curve_radii_over_re, float)
+    curve_fit = _rotation_curve_eval(radii_pix, vproj_fit, rt_fit, renderer.rotation_profile)
+    v2re_fit = float(_rotation_curve_eval(2.0 * re0, vproj_fit, rt_fit, renderer.rotation_profile))
+
+    # Step 3: Local Gauss-Newton / finite-difference Hessian covariance for parameter & curve uncertainties
+    vproj_err = np.nan
+    v2re_err = np.nan
+    curve_err = np.full_like(radii_pix, np.nan)
+    cov = None
+    if compute_covariance and a_rot > 1e-10:
+        # Build Jacobian of weighted residual wrt nonlinear params (at profiled linear amplitudes)
+        eps_phys = np.array([5.0, 0.05, 5.0, 2.0, 0.02, 1.0])[:n_par]
+        w_sqrt = np.sqrt(inv_var)
+        # Include linear parameters (a_line, a_cont, bkg) in full Gauss-Newton Fisher matrix
+        # so amplitude-velocity covariance is properly propagated!
+        cols = []
+        for j in range(n_par):
+            step = eps_phys[j]
+            pp = best_p.copy(); pp[j] = min(hi_b[j], best_p[j] + step)
+            pm = best_p.copy(); pm[j] = max(lo_b[j], best_p[j] - step)
+            denom = pp[j] - pm[j]
+            if denom <= 0:
+                cols.append(np.zeros_like(data_flat))
+                continue
+            vp, rtp, vsp, svp, lrp, dap = _unpack(pp)
+            vm, rtm, vsm, svm, lrm, dam = _unpack(pm)
+            ip = renderer.render(vproj_km_s=vp, rt_pixel=rtp, v_sys_km_s=vsp, sigma_v_km_s=svp, log_re_ratio=lrp, delta_pa_deg=dap)
+            im = renderer.render(vproj_km_s=vm, rt_pixel=rtm, v_sys_km_s=vsm, sigma_v_km_s=svm, log_re_ratio=lrm, delta_pa_deg=dam)
+            cols.append((a_rot * (ip.ravel() - im.ravel()) / denom) * w_sqrt)
+        # Add linear nuisance columns (line amp, cont amp, bkg offset)
+        cols.append(img_rot.ravel() * w_sqrt)
+        cols.append(cont_flat * w_sqrt)
+        cols.append(np.ones_like(data_flat) * w_sqrt)
+        J = np.column_stack(cols)
+        H = J.T @ J
+        # Add prior precision on nonlinear diagonal
+        prior_sig = [
+            np.inf, cfg['log_rt_over_re_prior_sigma'],
+            cfg['v_sys_prior_sigma'], cfg['sigma_v_prior_sigma'],
+            cfg['log_re_ratio_prior_sigma'], cfg['delta_pa_prior_sigma'],
+        ][:n_par]
+        for j, ps in enumerate(prior_sig):
+            if np.isfinite(ps) and ps > 0:
+                H[j, j] += 1.0 / (ps * ps)
+        # Tiny ridge for numerical safety if linear continuum is zero
+        H_reg = H + np.diag(np.full(H.shape[0], 1e-12))
+        try:
+            cov_full = np.linalg.inv(H_reg)
+            cov = cov_full[:n_par, :n_par]
+            if cov[0, 0] > 0:
+                vproj_err = float(math.sqrt(cov[0, 0]))
+            # Propagate (vproj, log_rt) covariance to V(R) via Jacobian
+            cov_vr = cov[:2, :2]
+            dv_dvp = _rotation_curve_eval(radii_pix, 1.0, rt_fit, renderer.rotation_profile)
+            drt_eps = 1e-4
+            dv_dlrt = (
+                _rotation_curve_eval(radii_pix, vproj_fit, rt_fit * math.exp(drt_eps), renderer.rotation_profile)
+                - _rotation_curve_eval(radii_pix, vproj_fit, rt_fit * math.exp(-drt_eps), renderer.rotation_profile)
+            ) / (2.0 * drt_eps)
+            jac_c = np.column_stack([dv_dvp, dv_dlrt])
+            cvar = np.einsum('ij,jk,ik->i', jac_c, cov_vr, jac_c)
+            curve_err = np.sqrt(np.maximum(cvar, 0.0))
+            # Specifically at 2 Re
+            dv2_dvp = float(_rotation_curve_eval(2.0 * re0, 1.0, rt_fit, renderer.rotation_profile))
+            dv2_dlrt = float(
+                _rotation_curve_eval(2.0 * re0, vproj_fit, rt_fit * math.exp(drt_eps), renderer.rotation_profile)
+                - _rotation_curve_eval(2.0 * re0, vproj_fit, rt_fit * math.exp(-drt_eps), renderer.rotation_profile)
+            ) / (2.0 * drt_eps)
+            jv2 = np.array([dv2_dvp, dv2_dlrt])
+            v2re_err = float(math.sqrt(max(float(jv2 @ cov_vr @ jv2), 0.0)))
+        except np.linalg.LinAlgError:
+            pass
+
+    model_rot = a_rot * img_rot + b_rot * cont + bkg_rot
+    model_null = a_null * img_null + b_null * cont + bkg_null
+    v_at_bound = bool(abs(vproj_fit - lo_b[0]) < 1.0 or abs(vproj_fit - hi_b[0]) < 1.0)
+    rt_at_bound = bool(abs(best_p[1] - lo_b[1]) < 1e-3 or abs(best_p[1] - hi_b[1]) < 1e-3)
+
+    return {
+        'status': 'ok' if (best_ok and a_rot > 1e-10) else ('flat_velocity' if best_ok else 'fit_failed'),
+        'nuisance_mode': nuisance_mode,
+        'vproj_km_s': vproj_fit,
+        'vproj_err_km_s': vproj_err,
+        'rt_pixel': rt_fit,
+        'rt_over_re': rt_fit / re0,
+        'v2re_km_s': v2re_fit,
+        'v2re_err_km_s': v2re_err,
+        'v_sys_km_s': vsys_fit,
+        'sigma_v_km_s': sigv_fit,
+        'gas_re_ratio': math.exp(lre_fit),
+        'gas_pa_offset_deg': dpa_fit,
+        'line_amplitude': a_rot,
+        'continuum_amplitude': b_rot,
+        'background_offset_e': bkg_rot,
+        'chi2_rot': chi2_rot,
+        'chi2_null': chi2_null,
+        'objective_rot': q_rot,
+        'objective_null': q_null,
+        'delta_chi2_rot': delta_q,
+        'velocity_boundary': v_at_bound,
+        'rt_boundary': rt_at_bound,
+        'curve_radii_pixel': radii_pix.tolist(),
+        'projected_curve_km_s': curve_fit.tolist(),
+        'projected_curve_err_km_s': curve_err.tolist(),
+        'model_rot': model_rot,
+        'model_null': model_null,
+        'variance_used': var_final,
+        'fit_seconds': time.perf_counter() - t0,
+    }
+
+
+def fit_multiroll_kinematics_2d(
+    visits: list[dict],
+    *,
+    nuisance_mode: str = 'realistic',
+    priors: dict | None = None,
+    curve_radii_over_re: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0),
+    free_per_visit_vsys: bool = True,
+    rt_prior: bool = False,
+):
+    """Jointly fit K >= 2 independent slitless roll visits of the same galaxy.
+
+    Each visit dict contains:
+        ``observed_minus_bkg``, ``background_e``, ``read_noise_e``,
+        ``renderer`` (FastMultiLineRenderer built at that visit's detector PA),
+        ``continuum_template``.
+
+    All visits share the physical sky parameters ``(vproj, log_rt, sigma_v,
+    log_re_ratio, delta_pa)`` and common line/continuum normalizations (when
+    renderers are scaled to each visit's exposure time), while allowing
+    independent per-visit background offsets and (when ``free_per_visit_vsys=True``)
+    independent per-visit wavelength zero-point shifts ``v_sys_k``!
+    """
+    t0 = time.perf_counter()
+    if len(visits) < 2:
+        raise ValueError('Multi-roll fitting requires at least 2 visits')
+
+    cfg = dict(DEFAULT_PRIORS)
+    if priors:
+        cfg.update(priors)
+    if not rt_prior:
+        cfg['log_rt_over_re_prior_sigma'] = np.inf
+
+    n_visits = len(visits)
+    re0 = visits[0]['renderer'].base_morphology.re_pixel
+
+    # Build stage-1 smoothed variances and unbiased null variances per visit
+    inv_vars = []
+    data_flats = []
+    cont_flats = []
+    for vis in visits:
+        d = np.asarray(vis['observed_minus_bkg'], float)
+        c = np.asarray(vis['continuum_template'], float)
+        vf = float(vis['background_e']) + float(vis['read_noise_e']) ** 2
+        v1 = np.maximum(gaussian_filter(d, sigma=1.0), 0.0) + vf
+        data_flats.append(d.ravel())
+        cont_flats.append(c.ravel())
+        inv_vars.append(1.0 / v1.ravel())
+
+    # Shared parameter layout:
+    # [vproj, log_rt, (sigma_v, log_re_ratio, delta_pa)?, v_sys_0, (v_sys_1, ...)?]
+    if nuisance_mode == 'realistic':
+        shared_bounds = [
+            cfg['vproj_bounds'], cfg['log_rt_over_re_bounds'],
+            cfg['sigma_v_bounds'], cfg['log_re_ratio_bounds'], cfg['delta_pa_bounds'],
+        ]
+        shared_scales = [150.0, 0.7, 35.0, 0.25, 10.0]
+        n_shared_phys = 5
+    elif nuisance_mode == 'free_kinematics':
+        shared_bounds = [cfg['vproj_bounds'], cfg['log_rt_over_re_bounds'], cfg['sigma_v_bounds']]
+        shared_scales = [150.0, 0.7, 35.0]
+        n_shared_phys = 3
+    else:
+        shared_bounds = [cfg['vproj_bounds'], cfg['log_rt_over_re_bounds']]
+        shared_scales = [150.0, 0.7]
+        n_shared_phys = 2
+
+    n_vsys = n_visits if (free_per_visit_vsys and nuisance_mode != 'oracle_fixed') else (1 if nuisance_mode != 'oracle_fixed' else 0)
+    bounds = shared_bounds + [cfg['v_sys_bounds']] * n_vsys
+    scales = np.array(shared_scales + [80.0] * n_vsys, float)
+    lo_b = np.array([b[0] for b in bounds], float)
+    hi_b = np.array([b[1] for b in bounds], float)
+    n_par = len(bounds)
+    null_free = list(range(2, n_par))
+
+    def _unpack_shared(p):
+        vproj = float(p[0])
+        rt = re0 * math.exp(float(p[1]))
+        sigv = float(p[2]) if n_shared_phys > 2 else 30.0
+        lre = float(p[3]) if n_shared_phys > 3 else 0.0
+        dpa = float(p[4]) if n_shared_phys > 4 else 0.0
+        if n_vsys == 0:
+            vsys_list = [0.0] * n_visits
+        elif n_vsys == 1:
+            vsys_list = [float(p[n_shared_phys])] * n_visits
+        else:
+            vsys_list = [float(p[n_shared_phys + k]) for k in range(n_visits)]
+        return vproj, rt, sigv, lre, dpa, vsys_list
+
+    def _penalty(p, *, is_null=False):
+        pen = 0.0
+        if not is_null and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
+            pen += ((p[1] - cfg['log_rt_over_re_prior_center']) / cfg['log_rt_over_re_prior_sigma']) ** 2
+        if n_shared_phys > 2 and np.isfinite(cfg['sigma_v_prior_sigma']):
+            pen += ((p[2] - cfg['sigma_v_prior_center']) / cfg['sigma_v_prior_sigma']) ** 2
+        if n_shared_phys > 3 and np.isfinite(cfg['log_re_ratio_prior_sigma']):
+            pen += (p[3] / cfg['log_re_ratio_prior_sigma']) ** 2
+        if n_shared_phys > 4 and np.isfinite(cfg['delta_pa_prior_sigma']):
+            pen += (p[4] / cfg['delta_pa_prior_sigma']) ** 2
+        return float(pen)
+
+    def _eval_joint(p, iv_list, *, is_null=False):
+        vproj, rt, sigv, lre, dpa, vsys_list = _unpack_shared(p)
+        # Eliminate per-visit weighted mean exactly, then solve common (a_line, a_cont) NNLS!
+        yy = ll = cc2 = lc_dot = ly = cy = 0.0
+        imgs = []
+        means = []
+        for k, vis in enumerate(visits):
+            img = vis['renderer'].render(
+                vproj_km_s=0.0 if is_null else vproj,
+                rt_pixel=rt,
+                v_sys_km_s=vsys_list[k],
+                sigma_v_km_s=sigv,
+                log_re_ratio=lre,
+                delta_pa_deg=dpa,
+            )
+            imgs.append(img)
+            w = iv_list[k]
+            wsum = float(np.sum(w))
+            lf = img.ravel()
+            cf = cont_flats[k]
+            df = data_flats[k]
+            ym = float((df @ w) / wsum)
+            lm = float((lf @ w) / wsum)
+            cm = float((cf @ w) / wsum)
+            means.append((ym, lm, cm))
+            yc, lc, cc = df - ym, lf - lm, cf - cm
+            yy += float(yc @ (w * yc))
+            ll += float(lc @ (w * lc))
+            cc2 += float(cc @ (w * cc))
+            lc_dot += float(lc @ (w * cc))
+            ly += float(lc @ (w * yc))
+            cy += float(cc @ (w * yc))
+
+        cands = [
+            (0.0, 0.0),
+            (max(ly / ll, 0.0) if ll > 1e-300 else 0.0, 0.0),
+            (0.0, max(cy / cc2, 0.0) if cc2 > 1e-300 else 0.0),
+        ]
+        det = ll * cc2 - lc_dot * lc_dot
+        if det > max(ll * cc2, 1e-300) * 1e-12:
+            a = (ly * cc2 - cy * lc_dot) / det
+            b = (cy * ll - ly * lc_dot) / det
+            if a >= 0.0 and b >= 0.0:
+                cands.append((a, b))
+        best_chi2, best_ab = math.inf, (0.0, 0.0)
+        for a, b in cands:
+            cval = yy + a * a * ll + b * b * cc2 + 2.0 * a * b * lc_dot - 2.0 * a * ly - 2.0 * b * cy
+            if cval < best_chi2:
+                best_chi2, best_ab = cval, (a, b)
+        a, b = best_ab
+        bkgs = [ym - a * lm - b * cm for ym, lm, cm in means]
+        chi2 = max(0.0, float(best_chi2))
+        return chi2 + _penalty(p, is_null=is_null), chi2, float(a), float(b), bkgs, imgs
+
+    def _fit_null_joint(iv_list, p0):
+        if not null_free:
+            pn = p0.copy(); pn[0] = 0.0; pn[1] = math.log(0.7)
+            return pn, *_eval_joint(pn, iv_list, is_null=True), True
+        zb = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in null_free]
+        z0 = p0[null_free] / scales[null_free]
+
+        def fn(z):
+            p = p0.copy(); p[0] = 0.0; p[1] = math.log(0.7); p[null_free] = z * scales[null_free]
+            return _eval_joint(p, iv_list, is_null=True)[0]
+
+        # The profiled objective can be nearly zero for a noiseless visit pair.
+        # A coarse forward difference biases its gradient at that minimum.
+        res = minimize(fn, z0, method='L-BFGS-B', bounds=zb, jac='3-point',
+                       options={'ftol': 1e-7, 'gtol': 1e-3, 'maxiter': 55})
+        pn = p0.copy(); pn[0] = 0.0; pn[1] = math.log(0.7); pn[null_free] = res.x * scales[null_free]
+        return pn, *_eval_joint(pn, iv_list, is_null=True), bool(res.success or res.status == 0)
+
+    p_init = np.zeros(n_par, float)
+    p_init[1] = math.log(0.7)
+    if n_shared_phys > 2:
+        p_init[2] = cfg['sigma_v_prior_center']
+
+    # Stage 1 null -> unbiased IRLS model variances per visit
+    p_n1, _, _, a_n1, b_n1, bkgs_n1, imgs_n1, _ = _fit_null_joint(inv_vars, p_init)
+    iv_final = []
+    for k, vis in enumerate(visits):
+        vf = float(vis['background_e']) + float(vis['read_noise_e']) ** 2
+        m_null = a_n1 * imgs_n1[k] + b_n1 * np.asarray(vis['continuum_template'], float) + bkgs_n1[k]
+        iv_final.append(1.0 / (np.maximum(m_null, 0.0) + vf).ravel())
+
+    p_null, q_null, chi2_null, a_null, b_null, bkgs_null, imgs_null, ok_null = _fit_null_joint(iv_final, p_n1)
+
+    zb_full = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in range(n_par)]
+    starts = []
+    for vs in (-180.0, 180.0):
+        ps = p_null.copy(); ps[0] = vs; ps[1] = math.log(0.7)
+        starts.append(ps)
+
+    def fun_rot(z):
+        return _eval_joint(z * scales, iv_final, is_null=False)[0]
+
+    best_p, best_q, best_ok = p_null.copy(), q_null, ok_null
+    for ps in starts:
+        z0 = np.clip(ps / scales, [b[0] for b in zb_full], [b[1] for b in zb_full])
+        res = minimize(fun_rot, z0, method='L-BFGS-B', bounds=zb_full, jac='3-point',
+                       options={'ftol': 1e-7, 'gtol': 1e-3, 'maxiter': 60})
+        if float(res.fun) < best_q:
+            best_q = float(res.fun)
+            best_p = res.x * scales
+            best_ok = True
+
+    q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot = _eval_joint(best_p, iv_final, is_null=False)
+    if q_rot > q_null:
+        best_p = p_null.copy()
+        q_rot, chi2_rot, a_rot, b_rot, bkgs_rot, imgs_rot = q_null, chi2_null, a_null, b_null, bkgs_null, imgs_null
+
+    vproj_fit, rt_fit, sigv_fit, lre_fit, dpa_fit, vsys_list = _unpack_shared(best_p)
+    radii_pix = re0 * np.asarray(curve_radii_over_re, float)
+    prof = visits[0]['renderer'].rotation_profile
+    curve_fit = _rotation_curve_eval(radii_pix, vproj_fit, rt_fit, prof)
+    v2re_fit = float(_rotation_curve_eval(2.0 * re0, vproj_fit, rt_fit, prof))
+    v_at_bound = bool(abs(vproj_fit - lo_b[0]) < 1.0 or abs(vproj_fit - hi_b[0]) < 1.0)
+    rt_at_bound = bool(abs(best_p[1] - lo_b[1]) < 1e-3 or abs(best_p[1] - hi_b[1]) < 1e-3)
+
+    return {
+        'status': 'ok' if (best_ok and a_rot > 1e-10) else ('flat_velocity' if best_ok else 'fit_failed'),
+        'nuisance_mode': nuisance_mode,
+        'n_visits': n_visits,
+        'vproj_km_s': vproj_fit,
+        'rt_pixel': rt_fit,
+        'rt_over_re': rt_fit / re0,
+        'v2re_km_s': v2re_fit,
+        'v_sys_list_km_s': vsys_list,
+        'sigma_v_km_s': sigv_fit,
+        'gas_re_ratio': math.exp(lre_fit),
+        'gas_pa_offset_deg': dpa_fit,
+        'line_amplitude': a_rot,
+        'continuum_amplitude': b_rot,
+        'background_offsets_e': bkgs_rot,
+        'chi2_rot': chi2_rot,
+        'chi2_null': chi2_null,
+        'objective_rot': q_rot,
+        'objective_null': q_null,
+        'delta_chi2_rot': max(0.0, float(q_null - q_rot)),
+        'velocity_boundary': v_at_bound,
+        'rt_boundary': rt_at_bound,
+        'curve_radii_pixel': radii_pix.tolist(),
+        'projected_curve_km_s': curve_fit.tolist(),
+        'fit_seconds': time.perf_counter() - t0,
+    }
+
+
+def score_kinematics_fit(
+    fit_result: dict,
+    *,
+    truth_vproj_km_s: float,
+    truth_rt_pixel: float,
+    re_pixel: float,
+    detection_threshold: float,
+    rotation_profile: str = 'arctan',
+    v2re_abs_tol_km_s: float = 35.0,
+    v2re_rel_tol: float = 0.20,
+    curve_rms_tol_km_s: float = 40.0,
+    vmax_tol_km_s: float = 50.0,
+    rt_dex_tol: float = 0.30,
+):
+    """Multi-tier astrophysical evaluation of a rotation-curve recovery fit.
+
+    Separates:
+    1. ``detected_rotation``: delta_chi2_rot > empirically calibrated null threshold.
+    2. ``v2re_success``: detected + characteristic velocity V(2 Re) recovered within
+       max(v2re_abs_tol_km_s, v2re_rel_tol * |V_true(2 Re)|) (and correct sign!).
+    3. ``curve_rms_success``: detected + curve RMSE over [0.5, 2.0] Re <= curve_rms_tol_km_s.
+    4. ``full_param_success``: detected + both Vproj and Rt individually constrained
+       (not at bounds, |dVproj| <= vmax_tol_km_s, |log10(Rt_fit/Rt_true)| <= rt_dex_tol).
+    """
+    ok = fit_result['status'] == 'ok'
+    detected = bool(ok and fit_result['delta_chi2_rot'] > detection_threshold)
+    radii = np.asarray(fit_result['curve_radii_pixel'], float)
+    true_curve = _rotation_curve_eval(radii, truth_vproj_km_s, truth_rt_pixel, rotation_profile)
+    fit_curve = np.asarray(fit_result['projected_curve_km_s'], float)
+    curve_rms = float(np.sqrt(np.mean((fit_curve - true_curve) ** 2)))
+    v2re_true = float(_rotation_curve_eval(2.0 * re_pixel, truth_vproj_km_s, truth_rt_pixel, rotation_profile))
+    v2re_err = float(fit_result['v2re_km_s'] - v2re_true)
+    v2re_tol = max(float(v2re_abs_tol_km_s), float(v2re_rel_tol) * abs(v2re_true))
+    vproj_err = float(fit_result['vproj_km_s'] - truth_vproj_km_s)
+    rt_log_err = float(math.log10(max(fit_result['rt_pixel'], 1e-6) / truth_rt_pixel))
+
+    is_rot = abs(truth_vproj_km_s) > 0.0
+    v2re_ok = bool(detected and is_rot and abs(v2re_err) <= v2re_tol and (fit_result['v2re_km_s'] * v2re_true > 0))
+    curve_ok = bool(detected and is_rot and curve_rms <= curve_rms_tol_km_s)
+    full_ok = bool(
+        detected and is_rot
+        and not fit_result['velocity_boundary']
+        and not fit_result['rt_boundary']
+        and abs(vproj_err) <= vmax_tol_km_s
+        and abs(rt_log_err) <= rt_dex_tol
+    )
+    return {
+        'numerical_ok': ok,
+        'detected_rotation': detected,
+        'false_positive': bool(detected and not is_rot),
+        'v2re_success': v2re_ok,
+        'curve_rms_success': curve_ok,
+        'full_param_success': full_ok,
+        'v2re_true_km_s': v2re_true,
+        'v2re_error_km_s': v2re_err if ok else None,
+        'vproj_error_km_s': vproj_err if ok else None,
+        'rt_log10_error_dex': rt_log_err if ok else None,
+        'curve_rms_km_s': curve_rms if ok else None,
+    }
