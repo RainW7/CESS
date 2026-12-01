@@ -30,7 +30,7 @@ __all__ = [
     "PolynomialGeometry", "load_polynomial_geometry",
 ]
 
-_DATA = Path(__file__).resolve().parents[1] / "data" / "csst_msc_sim_v3"
+_DATA = Path(__file__).resolve().parent / "data" / "csst_msc_sim_v3"
 _CHIPS = _DATA / "ccd" / "chip_definition.json"
 _MODELS = _DATA / "field_distortion"
 _GL_NODES, _GL_WEIGHTS = np.polynomial.legendre.leggauss(8)

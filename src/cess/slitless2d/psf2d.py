@@ -23,7 +23,7 @@ from scipy import fft, ndimage
 from scipy.interpolate import CubicSpline
 from scipy.optimize import brentq, root
 
-CSST_V3_ROOT = Path(__file__).resolve().parents[1] / "data" / "csst_msc_sim_v3"
+CSST_V3_ROOT = Path(__file__).resolve().parent / "data" / "csst_msc_sim_v3"
 # CESS band reference wavelength (Angstrom), REE80 (arcsec) and nominal band limits (Angstrom).
 BAND_PSF_REFERENCE = {
     "GU": (3370., .17, (2550., 4100.)),

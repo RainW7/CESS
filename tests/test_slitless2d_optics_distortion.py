@@ -28,7 +28,7 @@ from cess.slitless2d import (
 from cess.slitless2d.observation import Galaxy
 
 
-V3 = Path(__file__).resolve().parents[1] / 'src/cess/data/csst_msc_sim_v3'
+V3 = Path(__file__).resolve().parents[1] / 'src/cess/slitless2d/data/csst_msc_sim_v3'
 MODEL = V3 / 'field_distortion/FieldDistModel_v2.0.pickle'
 DEMO = Path('/Users/rain/emulator/sls_1d_spec-master/example/output')
 CHIPS = (1, 2, 3, 4, 5, 10, 21, 26, 27, 28, 29, 30)
