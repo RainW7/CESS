@@ -717,6 +717,9 @@ def _check_clip(threshold):
 
 # Default realistic physical priors (in parameter units)
 DEFAULT_PRIORS = {
+    'nii_scale_bounds': (0.0, 4.0),
+    'nii_scale_prior_center': 1.0,
+    'nii_scale_prior_sigma': np.inf,
     'vproj_bounds': (-450.0, 450.0),
     'log_rt_over_re_bounds': (math.log(0.20), math.log(3.0)),
     'log_rt_over_re_prior_center': math.log(0.70),
@@ -731,6 +734,14 @@ DEFAULT_PRIORS = {
     'delta_pa_bounds': (-35.0, 35.0),
     'delta_pa_prior_sigma': 10.0,  # ~10 deg gas vs stellar PA prior from CSST 0.15" imaging
 }
+
+
+def _nested_null_log_rt(cfg):
+    if not cfg['vproj_bounds'][0] <= 0 <= cfg['vproj_bounds'][1]:
+        raise ValueError('vproj_bounds must include zero for a nested null')
+    center = (cfg['log_rt_over_re_prior_center'] if np.isfinite(cfg['log_rt_over_re_prior_sigma'])
+              else math.log(0.7))
+    return float(np.clip(center, *cfg['log_rt_over_re_bounds']))
 
 
 def fit_kinematics_2d(
@@ -752,6 +763,7 @@ def fit_kinematics_2d(
     contaminant_bounds: list[tuple[float, float]] | tuple[tuple[float, float], ...] | None = None,
     contaminant_variance_e: np.ndarray | None = None,
     robust_sigma_clip: float | None = None,
+    fit_nii_ratio: bool = False,
 ):
     """Continuous 2D forward-modeling fit of a rotating disk emission line.
 
@@ -769,6 +781,8 @@ def fit_kinematics_2d(
         - ``realistic``: frees (vproj, log_rt, v_sys, sigma_v, log_re_ratio, delta_pa).
         - ``free_kinematics``: frees (vproj, log_rt, v_sys, sigma_v); morphology fixed.
         - ``oracle_fixed``: frees only (vproj, log_rt) (v1 comparison baseline).
+    fit_nii_ratio : bool
+        Fit a multiplier on the template [N II] doublet flux in both hypotheses.
     rt_prior : bool
         If True, applies weak Gaussian prior on log(Rt/Re); default False (flat).
     pixel_mask, robust_sigma_clip : boolean image, optional positive float
@@ -779,6 +793,10 @@ def fit_kinematics_2d(
     contaminant_variance_e : 2D ndarray, optional
         Additional electron-count variance, e.g. shot noise from a removed neighbor.
     """
+    if not isinstance(fit_nii_ratio, (bool, np.bool_)):
+        raise ValueError('fit_nii_ratio must be boolean')
+    if fit_nii_ratio and not renderer._nii_lines.any():
+        raise ValueError('fit_nii_ratio=True requires an Halpha+[N II] renderer with [N II] lines')
     t0 = time.perf_counter()
     data = np.asarray(observed_minus_bkg, float)
     cont = np.asarray(continuum_template, float)
@@ -830,43 +848,57 @@ def fit_kinematics_2d(
     else:
         raise ValueError(f'Unknown nuisance_mode {nuisance_mode!r}')
 
+    n_phys = len(param_names)
+    if fit_nii_ratio:
+        param_names += ('nii_scale',)
+        bounds.append(cfg['nii_scale_bounds'])
+        scales = np.append(scales, 0.5)
+        null_free.append(n_phys)
     n_par = len(param_names)
     lo_b = np.array([b[0] for b in bounds], float)
     hi_b = np.array([b[1] for b in bounds], float)
 
+    null_log_rt = _nested_null_log_rt(cfg) if fit_nii_ratio else math.log(0.7)
+
     def _unpack(p):
         vproj = float(p[0])
         rt = re0 * math.exp(float(p[1]))
-        v_sys = float(p[2]) if n_par > 2 else 0.0
-        sig_v = float(p[3]) if n_par > 3 else 30.0
-        lre = float(p[4]) if n_par > 4 else 0.0
-        dpa = float(p[5]) if n_par > 5 else 0.0
+        v_sys = float(p[2]) if n_phys > 2 else 0.0
+        sig_v = float(p[3]) if n_phys > 3 else 30.0
+        lre = float(p[4]) if n_phys > 4 else 0.0
+        dpa = float(p[5]) if n_phys > 5 else 0.0
         return vproj, rt, v_sys, sig_v, lre, dpa
 
     def _penalty(p, *, is_null=False):
         pen = 0.0
-        if not is_null and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
+        if (fit_nii_ratio or not is_null) and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
             pen += ((p[1] - cfg['log_rt_over_re_prior_center']) / cfg['log_rt_over_re_prior_sigma']) ** 2
-        if n_par > 2 and np.isfinite(cfg['v_sys_prior_sigma']):
+        if n_phys > 2 and np.isfinite(cfg['v_sys_prior_sigma']):
             pen += (p[2] / cfg['v_sys_prior_sigma']) ** 2
-        if n_par > 3 and np.isfinite(cfg['sigma_v_prior_sigma']):
+        if n_phys > 3 and np.isfinite(cfg['sigma_v_prior_sigma']):
             pen += ((p[3] - cfg['sigma_v_prior_center']) / cfg['sigma_v_prior_sigma']) ** 2
-        if n_par > 4 and np.isfinite(cfg['log_re_ratio_prior_sigma']):
+        if n_phys > 4 and np.isfinite(cfg['log_re_ratio_prior_sigma']):
             pen += (p[4] / cfg['log_re_ratio_prior_sigma']) ** 2
-        if n_par > 5 and np.isfinite(cfg['delta_pa_prior_sigma']):
+        if n_phys > 5 and np.isfinite(cfg['delta_pa_prior_sigma']):
             pen += (p[5] / cfg['delta_pa_prior_sigma']) ** 2
+        if fit_nii_ratio and np.isfinite(cfg['nii_scale_prior_sigma']):
+            pen += ((p[-1] - cfg['nii_scale_prior_center']) / cfg['nii_scale_prior_sigma']) ** 2
         return float(pen)
 
-    def _eval_obj(p, inv_var_flat, *, is_null=False):
+    def _render(p, is_null=False):
         vproj, rt, v_sys, sig_v, lre, dpa = _unpack(p)
-        img = renderer.render(
+        return renderer.render(
             vproj_km_s=0.0 if is_null else vproj,
             rt_pixel=rt,
             v_sys_km_s=v_sys,
             sigma_v_km_s=sig_v,
             log_re_ratio=lre,
             delta_pa_deg=dpa,
+            **({'nii_scale': float(p[-1])} if fit_nii_ratio else {}),
         )
+
+    def _eval_obj(p, inv_var_flat, *, is_null=False):
+        img = _render(p, is_null)
         total, a, b, bkg, coeff = _profile_linear_templates(
             data_flat, img.ravel(), cont_flat, inv_var_flat, active_mask=pixels.mask,
             extra_templates=pixels.templates, extra_bounds=pixels.bounds, extra_priors=pixels.priors)
@@ -877,7 +909,7 @@ def fit_kinematics_2d(
         if not null_free:
             p_null = p0_full.copy()
             p_null[0] = 0.0
-            p_null[1] = math.log(0.7)
+            p_null[1] = null_log_rt
             return p_null, *_eval_obj(p_null, inv_var_flat, is_null=True), True
         z0 = p0_full[null_free] / scales[null_free]
         zb = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in null_free]
@@ -885,22 +917,25 @@ def fit_kinematics_2d(
         def fun_null(z):
             p = p0_full.copy()
             p[0] = 0.0
-            p[1] = math.log(0.7)
+            p[1] = null_log_rt
             p[null_free] = z * scales[null_free]
             return _eval_obj(p, inv_var_flat, is_null=True)[0]
 
         res = minimize(fun_null, z0, method='L-BFGS-B', bounds=zb,
+                       jac='3-point' if fit_nii_ratio else None,
                        options={'ftol': 1e-7, 'gtol': 1e-3, 'eps': 1e-3, 'maxiter': 55})
         p_null = p0_full.copy()
         p_null[0] = 0.0
-        p_null[1] = math.log(0.7)
+        p_null[1] = null_log_rt
         p_null[null_free] = res.x * scales[null_free]
         return p_null, *_eval_obj(p_null, inv_var_flat, is_null=True), bool(res.success or res.status == 0)
 
     # Initial neutral vector
     p_init = np.zeros(n_par, float)
-    p_init[1] = math.log(0.7)
-    if n_par > 3:
+    if fit_nii_ratio:
+        p_init[-1] = np.clip(cfg['nii_scale_prior_center'], lo_b[-1], hi_b[-1])
+    p_init[1] = null_log_rt
+    if n_phys > 3:
         p_init[3] = cfg['sigma_v_prior_center']
 
     # Step 1: Fit null model under stage-1 smoothed variance, then build unbiased model variance!
@@ -921,17 +956,17 @@ def fit_kinematics_2d(
     zb_full = [(lo_b[i] / scales[i], hi_b[i] / scales[i]) for i in range(n_par)]
     neg_probes = []
     for v_probe in (-220.0, -100.0):
-        pp = p_null.copy(); pp[0] = v_probe; pp[1] = math.log(0.7)
+        pp = p_null.copy(); pp[0] = v_probe; pp[1] = null_log_rt
         neg_probes.append((_eval_obj(pp, inv_var, is_null=False)[0], v_probe))
     pos_probes = []
     for v_probe in (100.0, 220.0):
-        pp = p_null.copy(); pp[0] = v_probe; pp[1] = math.log(0.7)
+        pp = p_null.copy(); pp[0] = v_probe; pp[1] = null_log_rt
         pos_probes.append((_eval_obj(pp, inv_var, is_null=False)[0], v_probe))
     starts = []
     for v_start in (min(neg_probes)[1], min(pos_probes)[1]):
         ps = p_null.copy()
         ps[0] = v_start
-        ps[1] = math.log(0.7)
+        ps[1] = null_log_rt
         starts.append(ps)
 
     def fun_rot(z):
@@ -944,6 +979,7 @@ def fit_kinematics_2d(
     for ps in starts:
         z0 = np.clip(ps / scales, [b[0] for b in zb_full], [b[1] for b in zb_full])
         res = minimize(fun_rot, z0, method='L-BFGS-B', bounds=zb_full,
+                       jac='3-point' if fit_nii_ratio else None,
                        options={'ftol': 1e-7, 'gtol': 1e-3, 'eps': 1e-3, 'maxiter': 55})
         cand_p = res.x * scales
         cand_q = float(res.fun)
@@ -968,10 +1004,13 @@ def fit_kinematics_2d(
     vproj_err = np.nan
     v2re_err = np.nan
     curve_err = np.full_like(radii_pix, np.nan)
+    nii_scale_err = np.nan
     cov = None
     if compute_covariance and a_rot > 1e-10:
         # Build Jacobian of weighted residual wrt nonlinear params (at profiled linear amplitudes)
-        eps_phys = np.array([5.0, 0.05, 5.0, 2.0, 0.02, 1.0])[:n_par]
+        eps_phys = np.array([5.0, 0.05, 5.0, 2.0, 0.02, 1.0])[:n_phys]
+        if fit_nii_ratio:
+            eps_phys = np.append(eps_phys, 0.02)
         active = slice(None) if pixels.mask is None else pixels.mask
         w_sqrt = np.sqrt(inv_var[active])
         # Include linear parameters (a_line, a_cont, bkg) in full Gauss-Newton Fisher matrix
@@ -985,10 +1024,7 @@ def fit_kinematics_2d(
             if denom <= 0:
                 cols.append(np.zeros_like(w_sqrt))
                 continue
-            vp, rtp, vsp, svp, lrp, dap = _unpack(pp)
-            vm, rtm, vsm, svm, lrm, dam = _unpack(pm)
-            ip = renderer.render(vproj_km_s=vp, rt_pixel=rtp, v_sys_km_s=vsp, sigma_v_km_s=svp, log_re_ratio=lrp, delta_pa_deg=dap)
-            im = renderer.render(vproj_km_s=vm, rt_pixel=rtm, v_sys_km_s=vsm, sigma_v_km_s=svm, log_re_ratio=lrm, delta_pa_deg=dam)
+            ip, im = _render(pp), _render(pm)
             cols.append((a_rot * (ip.ravel()[active] - im.ravel()[active]) / denom) * w_sqrt)
         # Add linear nuisance columns (line amp, cont amp, bkg offset)
         cols.append(img_rot.ravel()[active] * w_sqrt)
@@ -1006,7 +1042,9 @@ def fit_kinematics_2d(
             np.inf, cfg['log_rt_over_re_prior_sigma'],
             cfg['v_sys_prior_sigma'], cfg['sigma_v_prior_sigma'],
             cfg['log_re_ratio_prior_sigma'], cfg['delta_pa_prior_sigma'],
-        ][:n_par]
+        ][:n_phys]
+        if fit_nii_ratio:
+            prior_sig.append(cfg['nii_scale_prior_sigma'])
         for j, ps in enumerate(prior_sig):
             if np.isfinite(ps) and ps > 0:
                 H[j, j] += 1.0 / (ps * ps)
@@ -1026,6 +1064,8 @@ def fit_kinematics_2d(
                 # Preserve the original ridge for the two-amplitude fit.
                 H_reg = H + np.diag(np.full(H.shape[0], 1e-12))
                 cov = np.linalg.inv(H_reg)[:n_par, :n_par]
+            if fit_nii_ratio and cov[-1, -1] > 0:
+                nii_scale_err = float(np.sqrt(cov[-1, -1]))
             if cov[0, 0] > 0:
                 vproj_err = float(math.sqrt(cov[0, 0]))
             # Propagate (vproj, log_rt) covariance to V(R) via Jacobian
@@ -1060,6 +1100,8 @@ def fit_kinematics_2d(
     return {
         'status': 'ok' if (best_ok and a_rot > 1e-10) else ('flat_velocity' if best_ok else 'fit_failed'),
         'nuisance_mode': nuisance_mode,
+        'nii_scale': float(best_p[-1]) if fit_nii_ratio else 1.0,
+        'nii_scale_err': nii_scale_err,
         'vproj_km_s': vproj_fit,
         'vproj_err_km_s': vproj_err,
         'rt_pixel': rt_fit,
@@ -1132,6 +1174,7 @@ def fit_multiroll_kinematics_2d(
     rt_prior: bool = False,
     robust_sigma_clip: float | None = None,
     independent_visit_amplitudes: bool = False,
+    fit_nii_ratio: bool = False,
 ):
     """Jointly fit K >= 2 independent slitless roll visits of the same galaxy.
 
@@ -1148,8 +1191,13 @@ def fit_multiroll_kinematics_2d(
     Line and continuum amplitudes are shared by default. Set
     independent_visit_amplitudes for distinct line complexes or epoch fluxes.
     The scalar amplitude summaries are arithmetic means over the visits.
+    fit_nii_ratio fits one shared multiplier on the template [N II] doublet flux.
     Each visit has its own sky offset and optional wavelength zero-point shift.
     """
+    if not isinstance(fit_nii_ratio, (bool, np.bool_)):
+        raise ValueError('fit_nii_ratio must be boolean')
+    if fit_nii_ratio and not any(vis['renderer']._nii_lines.any() for vis in visits):
+        raise ValueError('fit_nii_ratio=True requires at least one Halpha+[N II] visit renderer')
     t0 = time.perf_counter()
     if len(visits) < 2:
         raise ValueError('Multi-roll fitting requires at least 2 visits')
@@ -1216,17 +1264,15 @@ def fit_multiroll_kinematics_2d(
     n_vsys = n_visits if (free_per_visit_vsys and nuisance_mode != 'oracle_fixed') else (1 if nuisance_mode != 'oracle_fixed' else 0)
     bounds = shared_bounds + [cfg['v_sys_bounds']] * n_vsys
     scales = np.array(shared_scales + [80.0] * n_vsys, float)
+    if fit_nii_ratio:
+        bounds.append(cfg['nii_scale_bounds'])
+        scales = np.append(scales, 0.5)
     lo_b = np.array([b[0] for b in bounds], float)
     hi_b = np.array([b[1] for b in bounds], float)
     n_par = len(bounds)
     null_free = list(range(2, n_par))
-    null_log_rt = math.log(0.7)
-    if independent_visit_amplitudes:
-        if not lo_b[0] <= 0 <= hi_b[0]:
-            raise ValueError('vproj_bounds must include zero for a nested null')
-        if np.isfinite(cfg['log_rt_over_re_prior_sigma']):
-            null_log_rt = cfg['log_rt_over_re_prior_center']
-        null_log_rt = float(np.clip(null_log_rt, lo_b[1], hi_b[1]))
+    null_log_rt = (_nested_null_log_rt(cfg) if independent_visit_amplitudes or fit_nii_ratio
+                   else math.log(0.7))
 
     def _unpack_shared(p):
         vproj = float(p[0])
@@ -1244,7 +1290,7 @@ def fit_multiroll_kinematics_2d(
 
     def _penalty(p, *, is_null=False):
         pen = 0.0
-        if (independent_visit_amplitudes or not is_null) and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
+        if (independent_visit_amplitudes or fit_nii_ratio or not is_null) and np.isfinite(cfg['log_rt_over_re_prior_sigma']):
             pen += ((p[1] - cfg['log_rt_over_re_prior_center']) / cfg['log_rt_over_re_prior_sigma']) ** 2
         if n_shared_phys > 2 and np.isfinite(cfg['sigma_v_prior_sigma']):
             pen += ((p[2] - cfg['sigma_v_prior_center']) / cfg['sigma_v_prior_sigma']) ** 2
@@ -1252,6 +1298,8 @@ def fit_multiroll_kinematics_2d(
             pen += (p[3] / cfg['log_re_ratio_prior_sigma']) ** 2
         if n_shared_phys > 4 and np.isfinite(cfg['delta_pa_prior_sigma']):
             pen += (p[4] / cfg['delta_pa_prior_sigma']) ** 2
+        if fit_nii_ratio and np.isfinite(cfg['nii_scale_prior_sigma']):
+            pen += ((p[-1] - cfg['nii_scale_prior_center']) / cfg['nii_scale_prior_sigma']) ** 2
         return float(pen)
 
     def _eval_joint(p, iv_list, *, is_null=False):
@@ -1268,6 +1316,7 @@ def fit_multiroll_kinematics_2d(
                 sigma_v_km_s=sigv,
                 log_re_ratio=lre,
                 delta_pa_deg=dpa,
+                **({'nii_scale': float(p[-1])} if fit_nii_ratio else {}),
             )
             imgs.append(img)
             if independent_visit_amplitudes or joint_deblend:
@@ -1349,6 +1398,8 @@ def fit_multiroll_kinematics_2d(
         return pn, *_eval_joint(pn, iv_list, is_null=True), bool(res.success or res.status == 0)
 
     p_init = np.zeros(n_par, float)
+    if fit_nii_ratio:
+        p_init[-1] = np.clip(cfg['nii_scale_prior_center'], lo_b[-1], hi_b[-1])
     p_init[1] = math.log(0.7)
     if n_shared_phys > 2:
         p_init[2] = cfg['sigma_v_prior_center']
@@ -1415,6 +1466,7 @@ def fit_multiroll_kinematics_2d(
         'contaminant_amplitudes_per_visit': [c.tolist() for c in coeffs_rot],
         'n_valid_pixels_per_visit': counts,
         'masked_fraction_per_visit': [1.0 - n / d.size for n, d in zip(counts, data_flats)],
+        'nii_scale': float(best_p[-1]) if fit_nii_ratio else 1.0,
         'vproj_km_s': vproj_fit,
         'rt_pixel': rt_fit,
         'rt_over_re': rt_fit / re0,

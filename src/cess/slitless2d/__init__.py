@@ -32,6 +32,11 @@ from .kinematics import (
     FastMultiLineRenderer, extract_pv_curve,
     fit_kinematics_2d, fit_multiroll_kinematics_2d, score_kinematics_fit,
 )
+from .morphology import (
+    ClumpSpec, ClumpyDiskSpec, generate_random_clumps, render_clumpy_emission_line,
+    BulgeDiskSpec, effective_single_sersic, render_bulge_disk_continuum, build_bulge_disk_fit_templates,
+    RadialNIIGradientSpec, effective_radial_nii_metrics, render_radial_nii_halpha,
+)
 from .ccd_field import (
     PointingSpec, build_sky_catalog_from_cess,
     build_dense_pointing_catalog_from_cess, render_ccd_field, write_ccd_field_fits,
@@ -47,6 +52,9 @@ from .forecast import (
 )
 
 __all__ = [
+    "ClumpSpec", "ClumpyDiskSpec", "generate_random_clumps", "render_clumpy_emission_line",
+    "BulgeDiskSpec", "effective_single_sersic", "render_bulge_disk_continuum", "build_bulge_disk_fit_templates",
+    "RadialNIIGradientSpec", "effective_radial_nii_metrics", "render_radial_nii_halpha",
     "CSSTChipGeometry", "CSSTFieldDistortion", "PolynomialGeometry", "load_chip_geometry",
     "load_polynomial_geometry", "PSFKernel2D", "Kernel2DOptics", "FITS2DPSFOptics",
     "CSSTOpticalPSF", "CSSTSLSPSFInterp", "measure_psf_metrics", "adaptive_spatial_samples",
