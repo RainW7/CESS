@@ -784,8 +784,6 @@ class CSSTOpticalPSF(Kernel2DOptics):
         opd_nm = np.einsum("i,iyx->yx", coefficients, modes)
         field = amplitude * np.exp((2j*np.pi/(wave*.1)) * opd_nm)
         size = 4 * amplitude.shape[0]
-        intensity = abs(fft.fftshift(fft.fft2(field, s=(size, size))))**2
-        intensity /= intensity.sum()
         native = wave * 1e-10 / self.diameter_m * _ARCSEC_PER_RAD / 4
         sigmas = np.array((self.jitter_sigma_arcsec, math.hypot(self.jitter_sigma_arcsec,
                                                                 grism_sigma))) / native
@@ -796,8 +794,13 @@ class CSSTOpticalPSF(Kernel2DOptics):
         extent = math.ceil((half+.5)*step/native + 5*max(sigmas)) + 8
         if extent >= size//2:
             raise ValueError("requested stamp or blur exceeds the sampled pupil's FFT field of view")
-        origin = size//2
-        cut = intensity[origin-extent:origin+extent+1, origin-extent:origin+extent+1]
+        # The padded transform is separable. Only these central frequency bins
+        # enter the detector stamp. Parseval gives the normalization of the
+        # complete padded Fourier plane without allocating its discarded rows.
+        frequencies = np.arange(-extent, extent+1) % size
+        columns = fft.fft(field, n=size, axis=1)[:, frequencies]
+        plane = fft.fft(columns, n=size, axis=0)[frequencies]
+        cut = np.abs(plane)**2 / (size**2 * np.sum(amplitude**2))
         if sigmas.any():
             cut = ndimage.gaussian_filter(cut, sigmas, mode="constant", truncate=5)
         # The FFT gives point intensities. Integrate the tensor-product cubic
@@ -857,14 +860,20 @@ class CSSTOpticalPSF(Kernel2DOptics):
             x, y = self._center if source_xy is None else _xy(source_xy)
         return self._kernel(round(wave) or wave, 4*round(x/4), 4*round(y/4), order, n)
 
-    @lru_cache(maxsize=128)
-    def _kernel(self, wave, x, y, order, n):
+    @lru_cache(maxsize=32)
+    def _field_stamp(self, wave, x, y, n, grism):
+        """Share an optical solution across spectral orders with the same blur."""
         coeff = self._coefficients(x, y, self._defocus_nm)
         # Apply the OPD offset after solving for the nominal chip-center focus.
         if self.zernike_delta_nm is not None:
             coeff += self.zernike_delta_nm
-        grism = self.grism_sigma_x_arcsec if self.include_grism_dispersion_blur and order != 0 else 0
         stamp, retained = self._diffraction(wave, coeff, n, grism)
+        return stamp, retained, coeff
+
+    @lru_cache(maxsize=128)
+    def _kernel(self, wave, x, y, order, n):
+        grism = self.grism_sigma_x_arcsec if self.include_grism_dispersion_blur and order != 0 else 0
+        stamp, retained, coeff = self._field_stamp(wave, x, y, n, grism)
         info = dict(self.provenance(), source_xy=(x, y), focal_xy_mm=_focal_xy_mm(x, y, self._chip),
                     effective_source_xy=(x, y), applied_zernike_delta_nm=list(self.zernike_delta_nm or (0.0,) * 8),
                     order=order, noll_4_to_11_opd_nm=coeff.tolist(), stamp_flux_fraction=float(retained),

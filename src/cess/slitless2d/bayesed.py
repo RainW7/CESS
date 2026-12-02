@@ -31,6 +31,10 @@ class InputContractError(ValueError):
     """An explicit source selection or the original input contract is invalid."""
 
 
+class InvalidSourceRow(InputContractError):
+    """Row-local quality or wavelength support failure in a readable catalogue."""
+
+
 @dataclass(frozen=True)
 class BayeSEDSource:
     """Detached single-source arrays and JSON-serializable read provenance.
@@ -313,22 +317,22 @@ def load_bayesed_source(
         if (not np.isfinite(rest).all() or np.any(rest <= 0) or np.any(np.diff(rest) <= 0)):
             raise InputContractError("Rest wavelength must be finite, positive and strictly increasing; no sorting or repair")
         if not np.isfinite(z) or not 1e-8 <= z <= 10.:
-            raise InputContractError("best_fit/z must be finite within current CESS safety range [1e-8,10]")
+            raise InvalidSourceRow("best_fit/z must be finite within current CESS safety range [1e-8,10]")
         if not np.isfinite(fnu).all() or np.any(fnu < 0) or np.any(fnu > 1e100):
-            raise InputContractError("Selected intrinsic fnu must be finite, nonnegative and <=1e100; no clipping")
+            raise InvalidSourceRow("Selected intrinsic fnu must be finite, nonnegative and <=1e100; no clipping")
         parameters = {name: np.array([params_raw[index]], dtype=float)
                       for name, index in required_indices.items()}
         quality = int(input_quality_flags(parameters, fnu[None, :], np.array([z]))[0])
         if quality:
             reasons = [meaning for bit, meaning in FLAG_MEANINGS.items() if quality & bit]
-            raise InputContractError(f'Selected input row fails CESS quality flags {quality}: {reasons}')
+            raise InvalidSourceRow(f'Selected input row fails CESS quality flags {quality}: {reasons}')
         units = {wave_ds.name: _unit(wave_ds, "um"), z_ds.name: _unit(z_ds, "1"),
                  sed_ds.name: _unit(sed_ds, "uJy")}
         observed = rest * 1e4 * (1. + z)
         if not np.isfinite(observed).all() or np.any(np.diff(observed) <= 0):
             raise InputContractError("Observed wavelength conversion overflowed or lost monotonicity")
         if requested_range is not None and (observed[0] > requested_range[0] or observed[-1] < requested_range[1]):
-            raise InputContractError(
+            raise InvalidSourceRow(
                 f"Insufficient observed wavelength coverage: [{observed[0]}, {observed[-1]}] AA does not bracket {requested_range.tolist()}")
         selected_arrays = {
             "ID": _array_record(ids, id_raw, f"[{row}:{row + 1}]"),

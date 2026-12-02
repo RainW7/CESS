@@ -561,6 +561,7 @@ def load_cess_1d_source(
     re_definition='circularized',
     use_model_flux=True,
     pad_wave_range_A=(1500.0, 20000.0),
+    linked_rows=None,
 ):
     """Load one galaxy (SED + morphology + redshift + sky coords) from a CESS 1D HDF5 product.
 
@@ -575,6 +576,9 @@ def load_cess_1d_source(
     import h5py
 
     product = Path(product_path).expanduser().resolve(strict=True)
+    if linked_rows is not None and (input_path is None or linked_rows.product_path != product
+                                    or linked_rows.input_path != Path(input_path).expanduser().resolve()):
+        raise ValueError('linked_rows must refer to the requested raw input and CESS product')
     with h5py.File(product, 'r') as h:
         # Support both schema 3.0 ('catalog/parameters_desi') and legacy flat layout
         cat = h['catalog'] if 'catalog' in h else h
@@ -612,7 +616,7 @@ def load_cess_1d_source(
                 'lsf_warning': '1D CESS product already includes upstream LSF/morphology smoothing; provide input_path for intrinsic BayeSED SED',
             })
         else:
-            linked = link_product(input_path, product)
+            linked = linked_rows if linked_rows is not None else link_product(input_path, product)
             spectrum = linked.spectrum(int(row), sed_dataset=sed_dataset)
             if spectrum is None:
                 raise ValueError(f'CESS product row {row} is flagged invalid (data_mask==2)')

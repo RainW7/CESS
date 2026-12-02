@@ -641,6 +641,7 @@ def render_static_separable_fft(component, response, optics, geometry, *, source
 
     if non_gaussian:
         bins = np.searchsorted(cuts, w, side='right')
+        traces = []
         for k in np.unique(bins):
             sel = bins == k
             x, y = oversamp*tx[sel], oversamp*ty[sel]
@@ -649,9 +650,21 @@ def render_static_separable_fft(component, response, optics, geometry, *, source
             _deposit_bilinear(trace, x-x0, y-y0, e[sel])
             psf = optics.kernel_2d(centers[k], source_xy=source_xy, order=order_num, oversamp=oversamp)
             kernel = _detector_kernel(psf.with_pixel_response().image, oversamp)
-            conv = fftconvolve(fftconvolve(trace, g), kernel)
-            _accumulate_decimated(out, conv, x0-g.shape[1]//2-kernel.shape[1]//2,
-                                  y0-g.shape[0]//2-kernel.shape[0]//2, oversamp)
+            traces.append((x0-kernel.shape[1]//2, y0-kernel.shape[0]//2,
+                           fftconvolve(trace, kernel)))
+        # Morphology is achromatic for this separable renderer. Accumulate the
+        # chromatic point-source traces on their common subpixel grid before
+        # applying the same (possibly seam-clipped) galaxy kernel once.
+        left = min(x for x, _, _ in traces)
+        bottom = min(y for _, y, _ in traces)
+        right = max(x+part.shape[1] for x, _, part in traces)
+        top = max(y+part.shape[0] for _, y, part in traces)
+        trace = np.zeros((top-bottom, right-left))
+        for x, y, part in traces:
+            i, j = x-left, y-bottom
+            trace[j:j+part.shape[0], i:i+part.shape[1]] += part
+        conv = fftconvolve(trace, g)
+        _accumulate_decimated(out, conv, left-g.shape[1]//2, bottom-g.shape[0]//2, oversamp)
     else:
         sx, sy = (np.broadcast_to(v, w.shape) for v in optics.sigma(w))
         px = math.ceil(sampling.psf_tail_sigma*sx.max()+1)

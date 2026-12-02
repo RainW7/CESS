@@ -90,8 +90,14 @@ def photon_packets(sed, response, *, max_step_A=5., quadrature_order=4,
     knots = np.unique(np.r_[response.wave_A,
         sed.wave_A[(sed.wave_A > lo) & (sed.wave_A < hi)],
         extra[(extra>lo)&(extra<hi)]])
-    edges = np.unique(np.concatenate([np.linspace(a, b,
-        int(np.ceil((b-a)/max_step_A))+1) for a, b in zip(knots[:-1], knots[1:])]))
+    # Native response and SED knots already resolve most intervals. Subdivide
+    # only the remaining gaps, retaining every original knot exactly.
+    wide = np.flatnonzero(np.diff(knots) > max_step_A)
+    edges = knots
+    if wide.size:
+        interior = [np.linspace(knots[i], knots[i+1],
+                    int(np.ceil((knots[i+1]-knots[i])/max_step_A))+1)[1:-1] for i in wide]
+        edges = np.unique(np.concatenate([knots, *interior]))
     nodes, weights = np.polynomial.legendre.leggauss(quadrature_order)
     half = np.diff(edges)/2
     wave = ((edges[:-1]+half)[:, None]+half[:, None]*nodes).ravel()

@@ -37,7 +37,11 @@ from .morphology import (
     BulgeDiskSpec, effective_single_sersic, render_bulge_disk_continuum, build_bulge_disk_fit_templates,
     RadialNIIGradientSpec, effective_radial_nii_metrics, render_radial_nii_halpha,
 )
+from .extraction import extract_1d_spectrum, measure_0th_order_snr, compare_2d_extraction_to_cess1d
 from .ccd_field import (
+    DQ_OK, DQ_SATURATED, DQ_COSMIC_RAY, DQ_BAD_PIXEL, DQ_BAD_COLUMN, DQ_SPLIT_SEAM,
+    CSSTDetectorEffects, apply_csst_detector_effects, CSST_SPECTROSCOPIC_CHIPS,
+    FocalPlanePointingSpec, project_sky_to_12chips, simulate_12chip_pointing,
     PointingSpec, build_sky_catalog_from_cess,
     build_dense_pointing_catalog_from_cess, render_ccd_field, write_ccd_field_fits,
 )
@@ -52,6 +56,10 @@ from .forecast import (
 )
 
 __all__ = [
+    "DQ_OK", "DQ_SATURATED", "DQ_COSMIC_RAY", "DQ_BAD_PIXEL", "DQ_BAD_COLUMN", "DQ_SPLIT_SEAM",
+    "CSSTDetectorEffects", "apply_csst_detector_effects", "CSST_SPECTROSCOPIC_CHIPS",
+    "FocalPlanePointingSpec", "project_sky_to_12chips", "simulate_12chip_pointing",
+    "extract_1d_spectrum", "measure_0th_order_snr", "compare_2d_extraction_to_cess1d",
     "ClumpSpec", "ClumpyDiskSpec", "generate_random_clumps", "render_clumpy_emission_line",
     "BulgeDiskSpec", "effective_single_sersic", "render_bulge_disk_continuum", "build_bulge_disk_fit_templates",
     "RadialNIIGradientSpec", "effective_radial_nii_metrics", "render_radial_nii_halpha",

@@ -22,16 +22,21 @@ Supports:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
+from multiprocessing import get_context
 import json
 import math
-import os
 from pathlib import Path
 import time
 
 import numpy as np
 
-from .distortion import CSSTFieldDistortion
+from cess.cli.parallel import worker_thread_environment
+
+from .distortion import CSSTFieldDistortion, load_chip_geometry
+from .psf2d import CHIP_CONF_PAIR
 from .models import Spectrum
 from .observation import Galaxy, _json_safe, make_tan_wcs
 from .orders import DualGratingInwardDispersion
@@ -45,6 +50,165 @@ from .source import (
     render_component_subset,
     spatial_samples,
 )
+
+
+DQ_OK = 0
+DQ_SATURATED = 1 << 0
+DQ_COSMIC_RAY = 1 << 1
+DQ_BAD_PIXEL = 1 << 2
+DQ_BAD_COLUMN = 1 << 3
+DQ_SPLIT_SEAM = 1 << 4
+
+
+def _integer_at_least(value, name, lower):
+    if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
+            or value < lower):
+        raise ValueError(f'{name} must be an integer >= {lower}')
+    return int(value)
+
+
+@dataclass(frozen=True)
+class CSSTDetectorEffects:
+    """Parameters of a conditional coadded CCD realization, in electrons."""
+    enable_16ch_readout: bool = True
+    n_amp_y: int = 2
+    n_amp_x: int = 8
+    bias_residual_sigma_e: float = 1.5
+    gain_scatter_frac: float = 0.005
+    read_noise_scatter_frac: float = 0.05
+    enable_saturation: bool = True
+    bloom_bleed: bool = False
+    enable_cosmic_rays: bool = True
+    cr_rate_per_pix_per_exp: float = 2.5e-4
+    cr_coadd_rejection_eff: float = 0.90
+    enable_bad_pixels: bool = True
+    bad_pixel_fraction: float = 1.0e-4
+    n_bad_columns: int = 2
+    flag_split_seam_width_pix: int = 2
+
+    def __post_init__(self):
+        for name in ('enable_16ch_readout', 'enable_saturation', 'bloom_bleed',
+                     'enable_cosmic_rays', 'enable_bad_pixels'):
+            if not isinstance(getattr(self, name), (bool, np.bool_)):
+                raise ValueError(f'{name} must be Boolean')
+        for name in ('n_amp_y', 'n_amp_x', 'n_bad_columns', 'flag_split_seam_width_pix'):
+            _integer_at_least(getattr(self, name), name, int(name.startswith('n_amp')))
+        for name in ('bias_residual_sigma_e', 'gain_scatter_frac', 'read_noise_scatter_frac',
+                     'cr_rate_per_pix_per_exp', 'cr_coadd_rejection_eff', 'bad_pixel_fraction'):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f'{name} must be finite and non-negative')
+        if self.cr_coadd_rejection_eff > 1 or self.bad_pixel_fraction > 1:
+            raise ValueError('rejection efficiency and bad pixel fraction must be <= 1')
+
+
+def _bleed_column(sci, dq, y, x, excess, limit, lo, hi):
+    """Distribute charge to the nearest available wells in this amplifier."""
+    for distance in range(1, max(y-lo, hi-1-y) + 1):
+        rows = [r for r in (y-distance, y+distance) if lo <= r < hi and sci[r, x] < limit]
+        # Fill the smaller available well first, then give its surplus to the other.
+        rows.sort(key=lambda r: limit - float(sci[r, x]))
+        for i, r in enumerate(rows):
+            charge = min(excess / (len(rows)-i), limit - float(sci[r, x]))
+            sci[r, x] += charge
+            dq[r, x] |= DQ_SATURATED
+            excess -= charge
+        if excess <= 0:
+            break
+    return excess
+
+
+def apply_csst_detector_effects(expected_e, *, inst, origin_xy=(0, 0), split_x=None,
+                                effects=CSSTDetectorEffects(), seed=20261202, dtype=np.float32):
+    """Draw a coadd from expected source + sky + dark electrons, in 512-row strips.
+
+    VAR is the conditional Poisson + read variance before clipping and track injection.
+    DQ identifies nonlinear or defective pixels for rejection. Defect counts and CR
+    rates refer to the simulated window. Amplifier boundaries use full-chip coordinates.
+    """
+    expected = np.asarray(expected_e)
+    if expected.ndim != 2 or min(expected.shape) < 1 or np.dtype(dtype).kind != 'f':
+        raise ValueError('require a nonempty 2D expectation and floating output dtype')
+    ny, nx = expected.shape
+    x0, y0 = (_integer_at_least(value, 'origin_xy', 0) for value in origin_xy)
+    ch, cw = inst.ccd_shape_yx
+    h, w = ch // effects.n_amp_y, cw // effects.n_amp_x
+    if not h or not w or min(x0, y0) < 0 or x0+nx > cw or y0+ny > ch:
+        raise ValueError('window and amplifier layout must fit the physical CCD')
+    rng = np.random.default_rng(seed)
+    layout = (effects.n_amp_y, effects.n_amp_x)
+    gain, bias, rn_scale = np.ones(layout), np.zeros(layout), np.ones(layout)
+    if effects.enable_16ch_readout:
+        gain = np.clip(rng.normal(1, effects.gain_scatter_frac, layout), .8, 1.2)
+        bias = rng.normal(0, effects.bias_residual_sigma_e, layout)
+        rn_scale = np.clip(rng.normal(1, effects.read_noise_scatter_frac, layout), .5, 2.)
+    ax = np.minimum((x0 + np.arange(nx)) // w, layout[1]-1)
+    ay = np.minimum((y0 + np.arange(ny)) // h, layout[0]-1)
+    sci = np.empty(expected.shape, dtype=dtype)
+    variance = np.empty_like(sci)
+    dq = np.zeros(expected.shape, np.uint16)
+    bad_cols = (rng.choice(nx, min(nx, effects.n_bad_columns), replace=False)
+                if effects.enable_bad_pixels else np.empty(0, dtype=int))
+    dq[:, bad_cols] |= DQ_BAD_COLUMN
+    for start in range(0, ny, 512):
+        sl = slice(start, start+512)
+        mu = expected[sl].astype(float, copy=True)
+        if not np.isfinite(mu).all() or np.any(mu < 0):
+            raise ValueError('expected electrons must be finite and non-negative')
+        if effects.enable_bad_pixels and effects.bad_pixel_fraction:
+            bad = rng.random(mu.shape) < effects.bad_pixel_fraction
+            dq[sl][bad] |= DQ_BAD_PIXEL
+            hot = bad.nonzero()
+            new_counts = np.where(rng.random(len(hot[0])) < .5, 0,
+                                  mu[hot] + rng.uniform(50, 500, len(hot[0])))
+            mu[hot] = new_counts
+        mu[:, bad_cols] = 0
+        amps = (ay[sl, None], ax)
+        g = gain[amps]
+        rn = rn_scale[amps] * inst.total_read_noise_e
+        sci[sl] = (rng.poisson(mu) + rng.normal(0, rn)) * g + bias[amps]
+        variance[sl] = (mu + rn**2) * g**2
+    if effects.enable_cosmic_rays:
+        effective_exps = (1 if inst.n_exposures == 1 else
+                          inst.n_exposures * (1-effects.cr_coadd_rejection_eff))
+        hits = rng.poisson(effects.cr_rate_per_pix_per_exp * ny * nx * effective_exps)
+        # Integer eight-connected tracks, with a single energy budget per incident ray.
+        for length, direction in zip(rng.integers(1, 6, hits), rng.integers(0, 8, hits)):
+            angle = direction * np.pi / 4
+            step = np.arange(length)
+            y = rng.integers(ny) + round(np.sin(angle)) * step
+            x = rng.integers(nx) + round(np.cos(angle)) * step
+            inside = (x >= 0) & (x < nx) & (y >= 0) & (y < ny)
+            pixels = (y[inside], x[inside])
+            sci[pixels] += np.clip(rng.lognormal(np.log(3000), .85), 300, 60000) / length
+            dq[pixels] |= DQ_COSMIC_RAY
+    lost = 0.
+    if effects.enable_saturation:
+        limit = inst.full_well_e * inst.n_exposures
+        for start in range(0, ny, 512):
+            strip = sci[start:start+512]
+            sat = strip >= limit
+            dq[start:start+512][sat] |= DQ_SATURATED
+            if effects.bloom_bleed:
+                for r, x in zip(*np.nonzero(strip > limit)):
+                    y = start + r
+                    excess = float(sci[y, x]) - limit
+                    sci[y, x] = limit
+                    lo = max(0, ay[y]*h-y0)
+                    hi = ny if ay[y] == layout[0]-1 else min(ny, (ay[y]+1)*h-y0)
+                    lost += _bleed_column(sci, dq, y, x, excess, limit, lo, hi)
+            else:
+                np.minimum(strip, limit, out=strip)
+    if split_x is not None and effects.flag_split_seam_width_pix:
+        dq[:, np.abs(x0 + np.arange(nx) - split_x) <= effects.flag_split_seam_width_pix] |= DQ_SPLIT_SEAM
+    summary = dict(parameters=asdict(effects), channel_gain=gain.tolist(),
+                   channel_bias_e=bias.tolist(), channel_read_noise_scale=rn_scale.tolist(),
+                   unplaced_bleed_e=lost)
+    for name, bit in [('saturated', DQ_SATURATED), ('cr', DQ_COSMIC_RAY),
+                      ('bad', DQ_BAD_PIXEL), ('bad_column', DQ_BAD_COLUMN), ('seam', DQ_SPLIT_SEAM)]:
+        summary[f'n_{name}_pixels'] = sum(int(np.count_nonzero(dq[r:r+512] & bit))
+                                          for r in range(0, ny, 512))
+    return dict(sci=sci, variance=variance, dq=dq, detector_summary=summary)
 
 
 @dataclass(frozen=True)
@@ -135,28 +299,35 @@ def build_sky_catalog_from_cess(
             continue
         if len(galaxies) >= max_sources:
             raise ValueError(f'Selected sources exceed max_sources={max_sources}')
-        src = load_cess_1d_source(
-            product, int(r), band=band, input_path=input_path,
-            sed_dataset=sed_dataset, re_definition=re_definition,
-        )
-        comp = Component(src['morphology'], src['spectrum'], None, 0.0, name='cess_1d_sed')
-        gid = f'row{int(r)}_{src["source_id"]}'
-        galaxies.append(Galaxy(gid, (float(x), float(y)), (comp,)))
-        meta_rows.append({
-            'source_id': gid,
-            'product_row': int(r),
-            'ra_deg': src['ra_deg'],
-            'dec_deg': src['dec_deg'],
-            'x_pix': float(x),
-            'y_pix': float(y),
-            'redshift': src['redshift'],
-            'mag_z': src['mag_z'],
-            're_pix': src['morphology'].re_pixel,
-            'sersic_n': src['morphology'].n,
-            'axis_ratio': src['morphology'].axis_ratio,
-            'pa_deg': src['morphology'].pa_deg,
-        })
+        gal, meta = _catalog_galaxy(product, r, x, y, band, input_path, sed_dataset, re_definition)
+        galaxies.append(gal)
+        meta_rows.append(meta)
     return galaxies, meta_rows, wcs
+
+
+def _catalog_galaxy(product, r, x, y, band, input_path, sed_dataset, re_definition='circularized'):
+    src = load_cess_1d_source(
+        product, int(r), band=band, input_path=input_path,
+        sed_dataset=sed_dataset, re_definition=re_definition,
+    )
+    comp = Component(src['morphology'], src['spectrum'], None, 0.0, name='cess_1d_sed')
+    gid = f'row{int(r)}_{src["source_id"]}'
+    galaxy = Galaxy(gid, (float(x), float(y)), (comp,))
+    meta = {
+        'source_id': gid,
+        'product_row': int(r),
+        'ra_deg': src['ra_deg'],
+        'dec_deg': src['dec_deg'],
+        'x_pix': float(x),
+        'y_pix': float(y),
+        'redshift': src['redshift'],
+        'mag_z': src['mag_z'],
+        're_pix': src['morphology'].re_pixel,
+        'sersic_n': src['morphology'].n,
+        'axis_ratio': src['morphology'].axis_ratio,
+        'pa_deg': src['morphology'].pa_deg,
+    }
+    return galaxy, meta
 
 
 def build_dense_pointing_catalog_from_cess(
@@ -173,6 +344,7 @@ def build_dense_pointing_catalog_from_cess(
     seed=20261127,
     input_path=None,
     re_definition='circularized',
+    sed_dataset=None,
     include_split_seam_sources=4,
     split_x=3685.0,
 ):
@@ -231,14 +403,14 @@ def build_dense_pointing_catalog_from_cess(
     galaxies = []
     meta_rows = []
     for i, r in enumerate(chosen):
-        src = load_cess_1d_source(product, int(r), band=band, input_path=input_path, re_definition=re_definition)
+        src = load_cess_1d_source(product, int(r), band=band, input_path=input_path, sed_dataset=sed_dataset, re_definition=re_definition)
         if i < include_split_seam_sources and ox < split_x < ox + nx:
             # Place a few extended galaxies directly straddling the grating split seam!
             x = float(split_x + rng.uniform(-1.5, 1.5))
             y = float(oy + (i + 1) * ny / (include_split_seam_sources + 1))
         else:
             x = float(rng.uniform(ox - inflow_margin_x, ox + nx + inflow_margin_x))
-            y = float(rng.uniform(oy + 10.0, oy + ny - 10.0))
+            y = float(rng.uniform(oy + min(10., ny/2), oy + ny - min(10., ny/2)))
         ra_s, dec_s = wcs.pixel_to_world_values(x, y)
         comp = Component(src['morphology'], src['spectrum'], None, 0.0, name='cess_1d_sed')
         gid = f'src{i:04d}_r{int(r)}'
@@ -265,85 +437,38 @@ def _render_static_separable_fft(comp, *args, **kwargs):
     return render_static_separable_fft(comp, *args, **kwargs)
 
 
-def render_ccd_field(
-    galaxies,
-    *,
-    band='GI',
-    preset='csst_msc_v3',
-    orders=(0, 1, 2, 3),
-    ccd_shape_yx=None,
-    origin_xy=(0, 0),
-    split_x=None,
-    inward_mode='paired',
-    handle_split_seam=True,
-    n_exposures=4,
-    exposure_time_s=150.0,
-    psf_mode='cess_ree80',
-    chip_id: int | None = None,
-    psf_fits_path=None,
-    psf_pca_dir=None,
-    apply_field_distortion: bool = False,
-    field_aberration_strength: float = 1.0,
-    seed=20261127,
-    sampling=Sampling(radial_order=32, azimuthal_order=64, cutoff_re=6.0, max_wave_step_A=25.0),
-    save_order_images=True,
-    track_contamination=True,
-    overlap_threshold_e=1.0,
-    dtype=np.float32,
-    apply_saturation=False,
-    wcs=None,
-    meta_rows=None,
-):
-    """Render a multi-source, multi-order CSST CCD scene with dual-grating inward dispersion.
+class _OrderStamps(dict):
+    """Compact per-order images and the contributions in legacy addition order."""
 
-    Parameters
-    ----------
-    galaxies : sequence of Galaxy
-        Sources positioned in global CCD pixel coordinates (x, y).
-    orders : tuple of int
-        Spectral orders to render (default ``(0, 1, 2, 3)``; also supports -1, -2).
-    ccd_shape_yx : (ny, nx) or None
-        Defaults to the full CSST CCD shape ``(9232, 9216)`` from ``csst_msc_sim v3.0``.
-    origin_xy : (x0, y0)
-        Global CCD pixel coordinate of array index [0, 0].
-    split_x : float or None
-        X-coordinate of the dual-grating divider (default ``3685`` from
-        ``csst_msc_sim v3.0``; set ``4608`` for symmetric 50% split).
-    inward_mode : {'paired', 'reflected'}
-        ``paired`` uses official paired left/right CSST grating configs (e.g.
-        ``CSST_GI2.conf`` for x < split_x dispersing +x, ``CSST_GI1.conf`` for
-        x >= split_x dispersing -x). ``reflected`` reflects a single conf.
-    handle_split_seam : bool
-        When True, extended sources whose finite footprint straddles ``split_x``
-        split their source-plane quadrature points between left and right gratings.
-    dtype : numpy floating dtype
-        ``np.float32`` (default) keeps a full 9232x9216 image at ~325 MiB.
-    """
-    t0 = time.perf_counter()
-    inst = get_csst_preset(
-        band=band, preset=preset, n_exposures=n_exposures,
-        exposure_time_s=exposure_time_s, split_x=split_x, psf_mode=psf_mode,
-        chip_id=chip_id, psf_fits_path=psf_fits_path, psf_pca_dir=psf_pca_dir,
-        apply_field_distortion=apply_field_distortion, field_aberration_strength=field_aberration_strength,
-    )
-    shape = inst.ccd_shape_yx if ccd_shape_yx is None else (int(ccd_shape_yx[0]), int(ccd_shape_yx[1]))
+    def __init__(self):
+        super().__init__()
+        self.contributions = []
+
+    def add(self, number, box, pixels, overlap):
+        self.contributions.append((number, box, pixels, overlap))
+        if number not in self:
+            self[number] = (*box, pixels)
+            return
+        x, y, r, t, old = self[number]
+        xa, ya, xb, yb = box
+        left, bottom, right, top = min(x, xa), min(y, ya), max(r, xb), max(t, yb)
+        merged = np.zeros((top-bottom, right-left), dtype=pixels.dtype)
+        merged[y-bottom:t-bottom, x-left:r-left] = old
+        merged[ya-bottom:yb-bottom, xa-left:xb-left] += pixels
+        self[number] = (left, bottom, right, top, merged)
+
+
+def _render_context(inst, orders, inward_mode):
+    return (inst, inst.make_dual_inward_dispersion(orders=orders, split_x=inst.split_x, mode=inward_mode),
+            inst.make_order_factory(orders=orders, side='right'))
+
+
+def _render_sources(galaxies, context, *, orders_tuple, shape, origin_xy, sampling,
+                    handle_split_seam, track_contamination, overlap_threshold_e, dtype):
+    inst, inward, base_factory = context
+    sx_split = inst.split_x
     ny, nx = shape
-    x0, y0 = int(origin_xy[0]), int(origin_xy[1])
-    sx_split = float(inst.split_x)
-    orders_tuple = tuple(int(o) for o in orders)
-
-    inward = inst.make_dual_inward_dispersion(orders=orders_tuple, split_x=sx_split, mode=inward_mode)
-    base_factory = inst.make_order_factory(orders=orders_tuple, side='right')
-
-    total_source = np.zeros(shape, dtype=dtype)
-    order_images = {o: np.zeros(shape, dtype=dtype) for o in orders_tuple} if save_order_images else {}
-    n_overlap = np.zeros(shape, dtype=np.uint16) if track_contamination else None
-
-    # Store compact per-source order+1 stamps (only bounding boxes) for exact contamination metrics
-    order1_boxes = {} if track_contamination else None
-    meta_by_id = {m['source_id']: m for m in (meta_rows or [])}
-    source_records = []
-
+    x0, y0 = origin_xy
     for gal in galaxies:
         gx, gy = gal.source_xy
         max_extent = max(c.morphology.re_pixel * sampling.cutoff_re for c in gal.components)
@@ -377,12 +502,7 @@ def render_ccd_field(
             'in_ccd_center': bool(x0 <= gx < x0 + nx and y0 <= gy < y0 + ny),
             'captured_by_order': {str(o): 0.0 for o in orders_tuple},
         }
-        if gal.source_id in meta_by_id:
-            rec.update({k: meta_by_id[gal.source_id][k] for k in ('product_row', 'ra_deg', 'dec_deg', 'redshift', 'mag_z', 're_pix', 'sersic_n', 'axis_ratio', 'pa_deg') if k in meta_by_id[gal.source_id]})
-
-        src_order1_accum = None
-        src_order1_box = None
-
+        stamps = _OrderStamps()
         for side_tag, order_list in side_order_pairs:
             for order in order_list:
                 ord_sum = 0.0
@@ -415,32 +535,157 @@ def render_ccd_field(
                     if cap <= 0.0:
                         continue
                     ord_sum += cap
-                    view = np.s_[ya - y0:yb - y0, xa - x0:xb - x0]
-                    img_cast = img.astype(dtype, copy=False)
-                    total_source[view] += img_cast
-                    if save_order_images:
-                        order_images[order.order][view] += img_cast
-                    if track_contamination:
-                        n_overlap[view] += (img >= overlap_threshold_e).astype(np.uint16)
-                        if order.order == 1:
-                            if src_order1_box is None:
-                                src_order1_box = (xa - x0, ya - y0, xb - x0, yb - y0)
-                                src_order1_accum = img_cast.copy()
-                            else:
-                                # Expand box for split-seam or multi-component sources
-                                bx0, by0, bx1, by1 = src_order1_box
-                                nx0, ny0, nx1, ny1 = min(bx0, xa - x0), min(by0, ya - y0), max(bx1, xb - x0), max(by1, yb - y0)
-                                merged = np.zeros((ny1 - ny0, nx1 - nx0), dtype=dtype)
-                                merged[by0 - ny0:by1 - ny0, bx0 - nx0:bx1 - nx0] += src_order1_accum
-                                merged[(ya - y0) - ny0:(yb - y0) - ny0, (xa - x0) - nx0:(xb - x0) - nx0] += img_cast
-                                src_order1_box = (nx0, ny0, nx1, ny1)
-                                src_order1_accum = merged
-                rec['captured_by_order'][str(order.order)] += ord_sum
 
+                    box = (xa-x0, ya-y0, xb-x0, yb-y0)
+                    pixels = img.astype(dtype, copy=False)
+                    overlap = img >= overlap_threshold_e if track_contamination else None
+                    stamps.add(order.order, box, pixels, overlap)
+                rec['captured_by_order'][str(order.order)] += ord_sum
         rec['total_captured_e'] = float(sum(rec['captured_by_order'].values()))
-        rec['off_detector_inflow'] = bool((not rec['in_ccd_center']) and rec['total_captured_e'] > 0.0)
-        if track_contamination and src_order1_box is not None:
-            order1_boxes[gal.source_id] = (src_order1_box, src_order1_accum)
+        rec['off_detector_inflow'] = bool(not rec['in_ccd_center'] and rec['total_captured_e'] > 0)
+        yield rec, stamps
+
+
+def _init_render_worker(preset_kwargs, orders, inward_mode, options):
+    global _worker_context, _worker_options
+    _worker_context = _render_context(get_csst_preset(**preset_kwargs), orders, inward_mode)
+    _worker_options = options
+
+
+def _render_source_batch_worker(task):
+    return list(_render_sources(task, _worker_context, **_worker_options))
+
+
+def _parallel_stamps(galaxies, workers, batch_size, initargs):
+    # Bound completed but unconsumed results when the first source is expensive.
+    batches = iter(galaxies[i:i+batch_size] for i in range(0, len(galaxies), batch_size))
+    with (worker_thread_environment(1),
+          ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn'),
+                              initializer=_init_render_worker, initargs=initargs) as pool):
+        pending = deque()
+        for batch in batches:
+            pending.append(pool.submit(_render_source_batch_worker, batch))
+            if len(pending) == workers:
+                yield from pending.popleft().result()
+        for future in pending:
+            yield from future.result()
+
+
+def render_ccd_field(
+    galaxies,
+    *,
+    band='GI',
+    preset='csst_msc_v3',
+    orders=(0, 1, 2, 3),
+    ccd_shape_yx=None,
+    origin_xy=(0, 0),
+    split_x=None,
+    inward_mode='paired',
+    handle_split_seam=True,
+    n_exposures=4,
+    exposure_time_s=150.0,
+    psf_mode='cess_ree80',
+    chip_id: int | None = None,
+    psf_fits_path=None,
+    psf_pca_dir=None,
+    apply_field_distortion: bool = False,
+    field_aberration_strength: float = 1.0,
+    seed=20261127,
+    sampling=Sampling(radial_order=32, azimuthal_order=64, cutoff_re=6.0, max_wave_step_A=25.0),
+    save_order_images=True,
+    track_contamination=True,
+    overlap_threshold_e=1.0,
+    dtype=np.float32,
+    apply_saturation=False,
+    wcs=None,
+    meta_rows=None,
+    n_workers: int = 1,
+    batch_size: int | None = None,
+    detector_effects: CSSTDetectorEffects | None = None,
+):
+    """Render a multi-source, multi-order CSST CCD scene with dual-grating inward dispersion.
+
+    Parameters
+    ----------
+    galaxies : sequence of Galaxy
+        Sources positioned in global CCD pixel coordinates (x, y).
+    orders : tuple of int
+        Spectral orders to render (default ``(0, 1, 2, 3)``; also supports -1, -2).
+    ccd_shape_yx : (ny, nx) or None
+        Defaults to the full CSST CCD shape ``(9232, 9216)`` from ``csst_msc_sim v3.0``.
+    origin_xy : (x0, y0)
+        Global CCD pixel coordinate of array index [0, 0].
+    split_x : float or None
+        X-coordinate of the dual-grating divider (default ``3685`` from
+        ``csst_msc_sim v3.0``; set ``4608`` for symmetric 50% split).
+    inward_mode : {'paired', 'reflected'}
+        ``paired`` uses official paired left/right CSST grating configs (e.g.
+        ``CSST_GI2.conf`` for x < split_x dispersing +x, ``CSST_GI1.conf`` for
+        x >= split_x dispersing -x). ``reflected`` reflects a single conf.
+    handle_split_seam : bool
+        When True, extended sources whose finite footprint straddles ``split_x``
+        split their source-plane quadrature points between left and right gratings.
+    n_workers, batch_size : int
+        Processes and sources per dispatched batch (default one source). Workers
+        render clipped stamps. Only the parent allocates detector-sized images.
+    detector_effects : CSSTDetectorEffects or None
+        Select a coadded amplifier/defect/noise model and return a uint16 DQ image.
+        With None, use the original noise draw and apply_saturation setting.
+    dtype : numpy floating dtype
+        ``np.float32`` (default) keeps a full 9232x9216 image at ~325 MiB.
+    """
+    t0 = time.perf_counter()
+    _integer_at_least(n_workers, "n_workers", 1)
+    if batch_size is not None:
+        _integer_at_least(batch_size, "batch_size", 1)
+    preset_kwargs = dict(
+        band=band, preset=preset, n_exposures=n_exposures,
+        exposure_time_s=exposure_time_s, split_x=split_x, psf_mode=psf_mode,
+        chip_id=chip_id, psf_fits_path=psf_fits_path, psf_pca_dir=psf_pca_dir,
+        apply_field_distortion=apply_field_distortion, field_aberration_strength=field_aberration_strength,
+    )
+    inst = get_csst_preset(**preset_kwargs)
+    shape = inst.ccd_shape_yx if ccd_shape_yx is None else (int(ccd_shape_yx[0]), int(ccd_shape_yx[1]))
+    ny, nx = shape
+    x0, y0 = int(origin_xy[0]), int(origin_xy[1])
+    sx_split = float(inst.split_x)
+    orders_tuple = tuple(int(o) for o in orders)
+
+    total_source = np.zeros(shape, dtype=dtype)
+    order_images = {o: np.zeros(shape, dtype=dtype) for o in orders_tuple} if save_order_images else {}
+    n_overlap = np.zeros(shape, dtype=np.uint16) if track_contamination else None
+
+    # Store compact per-source order+1 stamps (only bounding boxes) for exact contamination metrics
+    order1_boxes = {} if track_contamination else None
+    meta_by_id = {m['source_id']: m for m in (meta_rows or [])}
+    source_records = []
+
+    options = dict(orders_tuple=orders_tuple, shape=shape, origin_xy=(x0, y0), sampling=sampling,
+                   handle_split_seam=handle_split_seam, track_contamination=track_contamination,
+                   overlap_threshold_e=overlap_threshold_e, dtype=dtype)
+    if n_workers == 1 or len(galaxies) <= 1:
+        rendered = _render_sources(galaxies, _render_context(inst, orders_tuple, inward_mode), **options)
+    else:
+        rendered = _parallel_stamps(galaxies, min(n_workers, len(galaxies)), batch_size or 1,
+                                    (preset_kwargs, orders_tuple, inward_mode, options))
+    for rec, stamps in rendered:
+        # Replay individual additions to retain legacy float rounding and overlap counts
+        # even when the same source has multiple components or crosses the grating seam.
+        for number, (xa, ya, xb, yb), pixels, overlap in stamps.contributions:
+            view = np.s_[ya:yb, xa:xb]
+            total_source[view] += pixels
+            if save_order_images:
+                order_images[number][view] += pixels
+            if track_contamination:
+                n_overlap[view] += overlap
+        if track_contamination and 1 in stamps:
+            *box, pixels = stamps[1]
+            order1_boxes[rec['source_id']] = (box, pixels)
+        meta = meta_by_id.get(rec['source_id'], {})
+        for key in ('product_row', 'ra_deg', 'dec_deg', 'redshift', 'mag_z', 're_pix',
+                    'sersic_n', 'axis_ratio', 'pa_deg'):
+            if key in meta:
+                rec[key] = meta[key]
         source_records.append(rec)
 
     # Compute exact per-source 1st-order contamination fractions from total_source & order_images
@@ -476,25 +721,34 @@ def render_ccd_field(
                 )
                 rec['contam_from_higher_orders_e'] = higher_e
 
+    del order1_boxes
     # Single unified detector noise realization (Poisson(source + sky + dark) + Gaussian read noise)
     bkg_e = float(inst.total_background_e)
     rn_e = float(inst.total_read_noise_e)
-    rng = np.random.default_rng(seed)
     expected = total_source + dtype(bkg_e)
-    variance = expected + dtype(rn_e * rn_e)
-    # Chunk Poisson/Normal draws by rows to keep peak memory small on 9232x9216 CCDs
-    sci = np.empty(shape, dtype=dtype)
-    row_chunk = 512
-    for r0 in range(0, ny, row_chunk):
-        r1 = min(ny, r0 + row_chunk)
-        exp_c = np.maximum(expected[r0:r1], 0.0)
-        obs_c = rng.poisson(exp_c).astype(np.float64)
-        if rn_e > 0:
-            obs_c += rng.normal(0.0, rn_e, size=exp_c.shape)
-        if apply_saturation:
-            obs_c = np.minimum(obs_c, inst.full_well_e * inst.n_exposures)
-        sci[r0:r1] = obs_c.astype(dtype)
+    detector = None
+    if detector_effects is not None:
+        detector = apply_csst_detector_effects(expected, inst=inst, origin_xy=(x0, y0),
+                                               split_x=sx_split, effects=detector_effects,
+                                               seed=seed, dtype=dtype)
+        sci, variance = detector['sci'], detector['variance']
+    else:
+        rng = np.random.default_rng(seed)
+        variance = expected + dtype(rn_e * rn_e)
+        # Chunk Poisson/Normal draws by rows to keep peak memory small on 9232x9216 CCDs
+        sci = np.empty(shape, dtype=dtype)
+        row_chunk = 512
+        for r0 in range(0, ny, row_chunk):
+            r1 = min(ny, r0 + row_chunk)
+            exp_c = np.maximum(expected[r0:r1], 0.0)
+            obs_c = rng.poisson(exp_c).astype(np.float64)
+            if rn_e > 0:
+                obs_c += rng.normal(0.0, rn_e, size=exp_c.shape)
+            if apply_saturation:
+                obs_c = np.minimum(obs_c, inst.full_well_e * inst.n_exposures)
+            sci[r0:r1] = obs_c.astype(dtype)
 
+    del expected
     elapsed = time.perf_counter() - t0
     n_rendered = sum(1 for r in source_records if r['total_captured_e'] > 0)
     n_inflow = sum(1 for r in source_records if r['off_detector_inflow'])
@@ -525,7 +779,10 @@ def render_ccd_field(
         'seed': int(seed),
         'instrument_provenance': inst.provenance,
     }
+    if detector is not None:
+        summary['detector_effects'] = detector['detector_summary']
     return {
+        'dq': detector['dq'] if detector is not None else None,
         'sci': sci,
         'source': total_source,
         'variance': variance,
@@ -579,6 +836,8 @@ def write_ccd_field_fits(path, result, *, overwrite=False):
     hdus.append(fits.ImageHDU(result['sci'], header=_hdr('electron'), name='SCI'))
     hdus.append(fits.ImageHDU(result['source'], header=_hdr('electron'), name='SOURCE'))
     hdus.append(fits.ImageHDU(result['variance'], header=_hdr('electron2'), name='VARIANCE'))
+    if result.get('dq') is not None:
+        hdus.append(fits.ImageHDU(result['dq'], header=_hdr('bitmask'), name='DQ'))
     if result['n_overlap'] is not None:
         hdus.append(fits.ImageHDU(result['n_overlap'], header=_hdr('count'), name='N_OVERLAP'))
     for ord_num, img in result['order_images'].items():
@@ -611,8 +870,190 @@ def write_ccd_field_fits(path, result, *, overwrite=False):
             rows_flat.append(row_d)
         hdus.append(fits.table_to_hdu(Table(rows_flat)))
         hdus[-1].name = 'CATALOG'
+    else:
+        hdus.append(fits.BinTableHDU.from_columns([
+            fits.Column(name='SOURCE_ID', format='1A'), fits.Column(name='X_PIX', format='D'),
+            fits.Column(name='Y_PIX', format='D')], nrows=0, name='CATALOG'))
 
     encoded = json.dumps(_json_safe(summary), sort_keys=True, allow_nan=False).encode('utf-8')
     hdus.append(fits.ImageHDU(np.frombuffer(encoded, dtype=np.uint8), name='PROVENANCE'))
     fits.HDUList(hdus).writeto(out_path, overwrite=overwrite, checksum=True)
     return out_path
+
+
+CSST_SPECTROSCOPIC_CHIPS = tuple(sorted(CHIP_CONF_PAIR))
+
+
+@dataclass(frozen=True)
+class FocalPlanePointingSpec:
+    """Sky position of the optical axis and position angle of focal-plane +y."""
+    ra_deg: float
+    dec_deg: float
+    roll_deg: float = 0.0
+    pixel_scale_arcsec: float = 0.074
+
+
+def _selected_chips(chip_ids):
+    ids = CSST_SPECTROSCOPIC_CHIPS if chip_ids is None else tuple(chip_ids)
+    if len(set(ids)) != len(ids) or any(chip not in CHIP_CONF_PAIR for chip in ids):
+        raise ValueError('chip_ids must contain distinct spectroscopic chips')
+    return ids
+
+
+def _ideal_pixel_positions(distortion, x, y):
+    """Invert the near-identity forward map, including its tangent extension at chip rims."""
+    u, v = np.asarray(x, float).copy(), np.asarray(y, float).copy()
+    for _ in range(20):
+        measured_x, measured_y = distortion.local_to_distorted_local(u, v)
+        du, dv = x - measured_x, y - measured_y
+        u += du
+        v += dv
+        if np.all(np.maximum(np.abs(du), np.abs(dv)) < 1e-8):
+            return u, v
+    raise ValueError('could not invert the chip footprint distortion')
+
+
+def project_sky_to_12chips(ra_deg, dec_deg, *, pointing: FocalPlanePointingSpec,
+                           chip_ids=None, margin_pix=1500.0, apply_field_distortion=True):
+    """Project a catalogue into detector pixels. Indices address the original sky rows.
+
+    Returned WCS objects describe the ideal TAN. Corners give sky coordinates
+    of the physical detector boundary (half a pixel outside the outer centers).
+    """
+    ra, dec = np.broadcast_arrays(np.atleast_1d(ra_deg), np.atleast_1d(dec_deg))
+    if ra.ndim != 1 or not np.isfinite(margin_pix) or margin_pix < 0:
+        raise ValueError('require a one-dimensional catalogue and finite non-negative margin')
+    fp_wcs = make_tan_wcs(reference_pixel_xy=(0, 0), **asdict(pointing))
+    fx, fy = fp_wcs.world_to_pixel_values(ra, dec)
+    indices = np.flatnonzero(np.isfinite(fx) & np.isfinite(fy))
+    chips = {}
+    for chip in _selected_chips(chip_ids):
+        geom = load_chip_geometry(chip)
+        nx, ny = geom.npix_x, geom.npix_y
+        wcs = fp_wcs.deepcopy()
+        wcs.wcs.crpix -= [geom.x_start_fp_pix, geom.y_start_fp_pix]
+        cx = np.array([0, nx, nx, 0]) - .5
+        cy = np.array([0, 0, ny, ny]) - .5
+        if apply_field_distortion:
+            distortion = CSSTFieldDistortion(chip)
+            x, y = distortion.distort_sky_to_local(ra[indices], dec[indices], wcs=wcs)
+            cx, cy = _ideal_pixel_positions(distortion, cx, cy)
+        else:
+            x, y = geom.fp_to_local(fx[indices], fy[indices])
+        # Local pixel centers run from zero to N-1; the silicon ends half a pixel farther.
+        use = ((-.5-margin_pix <= x) & (x < nx-.5+margin_pix) &
+               (-.5-margin_pix <= y) & (y < ny-.5+margin_pix))
+        x, y = x[use], y[use]
+        chips[chip] = dict(chip_id=chip, chip_name=geom.chip_name, band=CHIP_CONF_PAIR[chip][0],
+                           geometry=geom, wcs=wcs, indices=indices[use], x_pix=x, y_pix=y,
+                           corners_radec=np.column_stack(wcs.pixel_to_world_values(cx, cy)),
+                           in_chip_mask=(x >= -.5) & (x < nx-.5) & (y >= -.5) & (y < ny-.5))
+    return chips
+
+
+def simulate_12chip_pointing(product_path, *, pointing: FocalPlanePointingSpec,
+                             chip_ids=None, bands=None, preset='csst_msc_v3',
+                             orders=(0, 1, 2, 3), subarray_shape_yx=None,
+                             subarray_origin_xy=(0, 0), n_exposures=4, exposure_time_s=150.0,
+                             psf_mode='csst_optical_2d', apply_field_distortion=True,
+                             detector_effects=None, n_workers=1, max_sources_per_chip=2000,
+                             mag_limit=None, input_path=None, sed_dataset=None, output_dir=None,
+                             write_fits=False, overwrite=False, seed=20261202,
+                             dense_fallback_n_sources=None):
+    """Render one chip at a time. Full-frame and FITS runs return chip summaries;
+    in-memory subarray runs return image products. Dense fallback replaces a
+    catalogue below the specified count with a seeded synthetic placement.
+    """
+    import h5py
+
+    ids = _selected_chips(chip_ids)
+    if bands is not None:
+        wanted = {b.upper() for b in ([bands] if isinstance(bands, str) else bands)}
+        if not wanted <= {'GU', 'GV', 'GI'}:
+            raise ValueError('bands must be GU, GV or GI')
+        ids = [i for i in ids if CHIP_CONF_PAIR[i][0] in wanted]
+    if not ids:
+        raise ValueError('no chips selected')
+    _integer_at_least(max_sources_per_chip, 'max_sources_per_chip', 0)
+    if dense_fallback_n_sources is not None:
+        _integer_at_least(dense_fallback_n_sources, 'dense_fallback_n_sources', 0)
+        if dense_fallback_n_sources > max_sources_per_chip:
+            raise ValueError('dense_fallback_n_sources exceeds max_sources_per_chip')
+    directory = Path(output_dir).expanduser().resolve() if output_dir is not None else None
+    if write_fits and directory is None:
+        raise ValueError('write_fits requires output_dir')
+    if directory is not None:
+        directory.mkdir(parents=True, exist_ok=True)
+        manifest = directory / 'pointing_manifest.json'
+        if manifest.exists() and not overwrite:
+            raise FileExistsError(manifest)
+    product = Path(product_path).expanduser().resolve(strict=True)
+    with h5py.File(product, 'r') as h:
+        cat = h.get('catalog', h)
+        ds = cat['parameters_desi']
+        names = ds.attrs.get('columns', ds.attrs.get('name', ['RA','Dec','z_best','MAG_G','MAG_R','MAG_Z']))
+        cols = [v.decode() if isinstance(v, bytes) else str(v) for v in names]
+        ra, dec = ds[:, cols.index('RA')], ds[:, cols.index('Dec')]
+        valid = cat['data_mask'][:] != 2 if 'data_mask' in cat else np.ones(len(ds), bool)
+        mags = {}
+        if mag_limit is not None:
+            for band in {CHIP_CONF_PAIR[i][0] for i in ids}:
+                mags[band] = ds[:, cols.index({'GU':'MAG_G','GV':'MAG_R','GI':'MAG_Z'}[band])]
+    projections = project_sky_to_12chips(ra, dec, pointing=pointing, chip_ids=ids,
+                                         apply_field_distortion=apply_field_distortion)
+    chips, summaries = {}, {}
+    for chip, proj in projections.items():
+        band, geom, wcs = proj['band'], proj['geometry'], proj['wcs']
+        rows = proj['indices']
+        keep = valid[rows]
+        if mag_limit is not None:
+            keep &= mags[band][rows] <= mag_limit
+        rows = rows[keep]
+        if len(rows) > max_sources_per_chip:
+            raise ValueError(f'chip {chip} exceeds max_sources_per_chip={max_sources_per_chip}')
+        use_dense = dense_fallback_n_sources is not None and len(rows) < dense_fallback_n_sources
+        placement_seed, noise_seed = map(int, np.random.SeedSequence([seed, chip]).generate_state(2))
+        if use_dense:
+            local = PointingSpec(**asdict(pointing), reference_pixel_xy=tuple(wcs.wcs.crpix-1))
+            galaxies, metadata, _ = build_dense_pointing_catalog_from_cess(
+                product, pointing=local, n_sources=dense_fallback_n_sources, seed=placement_seed,
+                band=band, ccd_shape_yx=(geom.npix_y, geom.npix_x), sed_dataset=sed_dataset,
+                subarray_origin_xy=subarray_origin_xy, subarray_shape_yx=subarray_shape_yx,
+                input_path=input_path, mag_range=(17., min(22., mag_limit) if mag_limit is not None else 22.))
+            if apply_field_distortion:
+                distortion = CSSTFieldDistortion(chip)
+                for galaxy, meta in zip(galaxies, metadata):
+                    ideal = _ideal_pixel_positions(distortion, *galaxy.source_xy)
+                    meta['ra_deg'], meta['dec_deg'] = map(float, wcs.pixel_to_world_values(*ideal))
+        else:
+            galaxies, metadata = [], []
+            for r, x, y in zip(rows, proj['x_pix'][keep], proj['y_pix'][keep]):
+                gal, meta = _catalog_galaxy(product, r, x, y, band, input_path, sed_dataset)
+                galaxies.append(gal)
+                metadata.append(meta)
+        result = render_ccd_field(galaxies, band=band, preset=preset, orders=orders, chip_id=chip,
+                                  ccd_shape_yx=subarray_shape_yx, origin_xy=subarray_origin_xy,
+                                  n_exposures=n_exposures, exposure_time_s=exposure_time_s,
+                                  psf_mode=psf_mode, apply_field_distortion=apply_field_distortion,
+                                  detector_effects=detector_effects, n_workers=n_workers, seed=noise_seed,
+                                  wcs=wcs, meta_rows=metadata)
+        summary = result['summary']
+        summary.update(chip_id=chip, chip_name=geom.chip_name, corners_radec=proj['corners_radec'].tolist(),
+                       n_projected_sources=len(rows), dense_fallback=use_dense, placement_seed=placement_seed)
+        if write_fits:
+            path = directory / f'csst_{geom.chip_name}_{band}.fits'
+            write_ccd_field_fits(path, result, overwrite=overwrite)
+            summary['fits_path'] = str(path)
+        summaries[chip] = summary
+        chips[chip] = result if subarray_shape_yx is not None and not write_fits else summary
+        del result
+    summary = dict(n_chips=len(chips), seed=int(seed), product_path=str(product),
+                   input_path=str(input_path) if input_path is not None else None,
+                   sed_dataset=sed_dataset, mag_limit=mag_limit, max_sources_per_chip=max_sources_per_chip,
+                   dense_fallback_n_sources=dense_fallback_n_sources, apply_field_distortion=apply_field_distortion,
+                   n_rendered_sources=sum(v['n_rendered_sources'] for v in summaries.values()))
+    info = dict(pointing=asdict(pointing), chips=chips, summary=summary)
+    if directory is not None:
+        with manifest.open('w' if overwrite else 'x') as output:
+            json.dump(_json_safe(dict(info, chips=summaries)), output, indent=2, allow_nan=False)
+    return info
