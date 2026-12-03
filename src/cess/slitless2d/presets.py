@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -346,7 +347,12 @@ def get_csst_preset(
             'sky_model': 'CESS updated_bkg.fits integrated across orders 0,+1,+2,-1,-2',
         }
     elif preset == 'sls_legacy':
-        root = Path(legacy_conf_dir or '/Users/rain/emulator/sls_1d_spec-master/data/conf')
+        conf_source = legacy_conf_dir or os.environ.get('CESS_LEGACY_SLS_CONF_DIR')
+        if not conf_source:
+            raise ValueError(
+                "preset='sls_legacy' requires explicit legacy_conf_dir or CESS_LEGACY_SLS_CONF_DIR"
+            )
+        root = Path(conf_source).expanduser().resolve()
         left_conf = root / left_name
         right_conf = root / right_name
         resp_dir = root
@@ -495,9 +501,7 @@ def simulate_parametric_galaxy(
         )
     else:
         cont_spec = continuum_spectrum
-        # Estimate continuum fnu at primary rest line for EW conversion if needed
-        w_ref = 6562.8 * (1.0 + float(redshift))
-        fnu_ujy = float(np.interp(w_ref, cont_spec.wave_A, cont_spec.fnu_ujy))
+        fnu_ujy = None
 
     components = [Component(morphology=morph_star, spectrum=cont_spec, rotation=None, sigma_v_km_s=0.0, name='continuum')]
 
@@ -507,7 +511,8 @@ def simulate_parametric_galaxy(
         wave_obs = primary_rest * (1.0 + float(redshift))
         if line_flux_erg_cm2_s is None:
             # F_line = f_lambda * EW_obs = (c / lambda^2) * f_nu * EW_rest * (1 + z)
-            f_line = fnu_ujy * 1e-29 * (2.99792458e18 / wave_obs ** 2) * float(rest_ew_A) * (1.0 + float(redshift))
+            fnu_line = fnu_ujy if fnu_ujy is not None else float(np.interp(wave_obs, cont_spec.wave_A, cont_spec.fnu_ujy))
+            f_line = fnu_line * 1e-29 * (2.99792458e18 / wave_obs ** 2) * float(rest_ew_A) * (1.0 + float(redshift))
         else:
             f_line = float(line_flux_erg_cm2_s)
         rot = Rotation(

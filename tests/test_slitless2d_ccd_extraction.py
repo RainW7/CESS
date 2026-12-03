@@ -426,3 +426,23 @@ def test_batch_pointing_fits_and_extraction(raw_file,tmp_path):
         row, = csv.DictReader(f)
     assert float(row['snr0_aperture_expected']) > 0
     assert row['order1_on_detector'] == 'False' and row['snr1_optimal'] == ''
+
+
+def test_batch_preflight_tolerates_invalid_row0_and_space_bands(raw_file, tmp_path):
+    with h5py.File(raw_file, 'r+') as h:
+        h['best_fit/z'][0] = 0.0  # fails CESS safety bound z >= 1e-8
+    out = tmp_path / 'skip_r0'
+    res = subprocess.run(
+        [sys.executable, str(GRAVITY / 'slitless2d_bayesed_batch.py'),
+         '--bayesed-input', str(raw_file), '--output-dir', str(out),
+         '--bands', 'GV GI', '--max-sources', '2', '--mode', 'stamps'],
+        text=True, capture_output=True, check=True,
+    )
+    first_line = json.loads(res.stdout.splitlines()[0])
+    assert first_line['plan']['config']['bands'] == ['GV', 'GI']
+    assert first_line['plan']['files'][0]['dataset'] == '/best_fit/spec_total'
+    summary, = out.glob('*/snr.json')
+    payload = json.loads(summary.read_text())
+    assert {m['row'] for m in payload['measurements']} == {1}
+    assert {m['band'] for m in payload['measurements']} == {'GV', 'GI'}
+    assert any(s['row'] == 0 for s in payload['skipped'])

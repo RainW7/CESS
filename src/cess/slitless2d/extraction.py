@@ -68,7 +68,7 @@ def _trace_columns(order, shape, source_xy, origin_xy):
     geometry, response = order.geometry, order.response
     dx = np.arange(nx) + (origin_xy[0] - source_xy[0])
     lo, hi = geometry.dx_range
-    ix = np.flatnonzero((lo < dx) & (dx < hi))
+    ix = np.flatnonzero((lo <= dx) & (dx <= hi))
     wave = geometry.wavelength(dx[ix])
     supported = (response.wave_A[0] <= wave) & (wave <= response.wave_A[-1]) & np.isfinite(wave)
     ix, wave = ix[supported], wave[supported]

@@ -382,3 +382,25 @@ def test_gauss_jacobi_real_sersic_and_static_fft_parity():
     )
     assert abs(float(fft_img.sum()) - float(ref.sum())) / float(ref.sum()) < 1e-3
     assert float(np.linalg.norm(fft_img - ref) / np.linalg.norm(ref)) < 0.01
+
+
+def test_sls_legacy_requires_explicit_conf_dir(monkeypatch):
+    monkeypatch.delenv('CESS_LEGACY_SLS_CONF_DIR', raising=False)
+    with pytest.raises(ValueError, match='legacy_conf_dir'):
+        get_csst_preset('GI', preset='sls_legacy')
+
+
+def test_simulate_parametric_galaxy_ew_uses_primary_line_continuum():
+    # Steeply sloped continuum: 100 uJy around [O III] 5007*(1+z) vs 10 uJy around Halpha*(1+z).
+    z = 0.50
+    w_oiii = 5006.84 * (1.0 + z)
+    cont = Spectrum([1500.0, 7000.0, 8000.0, 9000.0, 20000.0], [100.0, 100.0, 100.0, 10.0, 10.0])
+    _, _, prov, _ = simulate_parametric_galaxy(
+        band='GI', preset='csst_msc_v3', orders=(1,), redshift=z,
+        continuum_spectrum=cont, line_complex='OIII_Hbeta', rest_ew_A=100.0,
+        sampling=Sampling(radial_order=12, azimuthal_order=24, cutoff_re=4.0, max_wave_step_A=50.0),
+    )
+    comps = prov['sources'][0]['orders'][0]['components']
+    oiii = next(c for c in comps if c['component'] == 'OIII_5007')
+    expected_flux = 100.0 * 1e-29 * (2.99792458e18 / w_oiii ** 2) * 100.0 * (1.0 + z)
+    assert np.isclose(oiii['spectrum']['flux_erg_cm2_s'], expected_flux, rtol=1e-12)

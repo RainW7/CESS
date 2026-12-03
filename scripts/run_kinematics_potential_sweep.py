@@ -523,7 +523,8 @@ def build_experiment_matrix() -> tuple[list[dict], list[dict]]:
     add('presets', 'csst_msc_v3 (REE80=0.19")', preset='csst_msc_v3', psf_mode='cess_ree80', ab_mag=19.0)
     add('presets', 'cess_v09 (CESS 1D TP/sky)', preset='cess_v09', psf_mode='cess_ree80', ab_mag=19.0)
     add('presets', 'csst_msc_v3 (REE80=0.30" spec)', preset='csst_msc_v3', psf_mode='csst_spec_ree80', ab_mag=19.0)
-    add('presets', 'sls_legacy (2021 conf/sky)', preset='sls_legacy', psf_mode='v1_compat', ab_mag=19.0)
+    if os.environ.get('CESS_LEGACY_SLS_CONF_DIR'):
+        add('presets', 'sls_legacy (2021 conf/sky)', preset='sls_legacy', psf_mode='v1_compat', ab_mag=19.0)
 
     # 8. Single-visit under loose realistic gas-morphology prior & mismatch (baseline for multi-roll comparison!)
     add('strategy_single', 'Single 600s PA=90° (loose morph)', ab_mag=18.0, pa_deg=90.0, nuisance_mode='realistic', n_null=30, n_target=40)

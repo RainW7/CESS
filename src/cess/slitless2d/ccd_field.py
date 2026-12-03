@@ -261,7 +261,7 @@ def build_sky_catalog_from_cess(
         cols = [v.decode('utf-8') if isinstance(v, bytes) else str(v) for v in raw_cols]
         if not cols:
             cols = ['RA', 'Dec', 'z_best', 'MAG_G', 'MAG_R', 'MAG_Z', 'n', 'Re', 'PA', 'baratio', 'str_mass']
-        data_mask = cat['data_mask'][:] if 'data_mask' in cat else np.ones(len(ds), dtype=int)
+        data_mask = cat['data_mask'][:].reshape(-1) if 'data_mask' in cat else np.ones(len(ds), dtype=int)
         row_indices = np.arange(len(ds)) if rows is None else np.asarray(rows, dtype=int)
         params = ds[:]
 
@@ -376,7 +376,7 @@ def build_dense_pointing_catalog_from_cess(
         cols = [v.decode('utf-8') if isinstance(v, bytes) else str(v) for v in raw_cols]
         if not cols:
             cols = ['RA', 'Dec', 'z_best', 'MAG_G', 'MAG_R', 'MAG_Z', 'n', 'Re', 'PA', 'baratio', 'str_mass']
-        data_mask = cat['data_mask'][:] if 'data_mask' in cat else np.ones(len(ds), dtype=int)
+        data_mask = cat['data_mask'][:].reshape(-1) if 'data_mask' in cat else np.ones(len(ds), dtype=int)
         params = ds[:]
 
     mag_col = {'GU': 'MAG_G', 'GV': 'MAG_R', 'GI': 'MAG_Z'}.get(band.upper(), 'MAG_Z')
@@ -994,7 +994,7 @@ def simulate_12chip_pointing(product_path, *, pointing: FocalPlanePointingSpec,
         names = ds.attrs.get('columns', ds.attrs.get('name', ['RA','Dec','z_best','MAG_G','MAG_R','MAG_Z']))
         cols = [v.decode() if isinstance(v, bytes) else str(v) for v in names]
         ra, dec = ds[:, cols.index('RA')], ds[:, cols.index('Dec')]
-        valid = cat['data_mask'][:] != 2 if 'data_mask' in cat else np.ones(len(ds), bool)
+        valid = cat['data_mask'][:].reshape(-1) != 2 if 'data_mask' in cat else np.ones(len(ds), bool)
         mags = {}
         if mag_limit is not None:
             for band in {CHIP_CONF_PAIR[i][0] for i in ids}:
@@ -1015,11 +1015,13 @@ def simulate_12chip_pointing(product_path, *, pointing: FocalPlanePointingSpec,
         placement_seed, noise_seed = map(int, np.random.SeedSequence([seed, chip]).generate_state(2))
         if use_dense:
             local = PointingSpec(**asdict(pointing), reference_pixel_xy=tuple(wcs.wcs.crpix-1))
+            mag_hi = min(22., float(mag_limit)) if mag_limit is not None else 22.
+            mag_lo = min(17., mag_hi - 2.0)
             galaxies, metadata, _ = build_dense_pointing_catalog_from_cess(
                 product, pointing=local, n_sources=dense_fallback_n_sources, seed=placement_seed,
                 band=band, ccd_shape_yx=(geom.npix_y, geom.npix_x), sed_dataset=sed_dataset,
                 subarray_origin_xy=subarray_origin_xy, subarray_shape_yx=subarray_shape_yx,
-                input_path=input_path, mag_range=(17., min(22., mag_limit) if mag_limit is not None else 22.))
+                input_path=input_path, mag_range=(mag_lo, mag_hi))
             if apply_field_distortion:
                 distortion = CSSTFieldDistortion(chip)
                 for galaxy, meta in zip(galaxies, metadata):

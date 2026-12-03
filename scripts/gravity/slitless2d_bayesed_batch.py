@@ -15,6 +15,7 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import re
 import tempfile
 
 import h5py
@@ -82,7 +83,7 @@ def parse_args():
     p.add_argument('--detector-effects', action='store_true')
     a = p.parse_args()
     def items(values, convert):
-        return [convert(v) for s in values for v in s.split(',')]
+        return [convert(v) for s in values for v in re.split(r'[\s,]+', s.strip()) if v]
     try:
         a.bands, a.orders = items(a.bands, str.upper), items(a.orders, int)
         if a.all_12_chips and a.chips:
@@ -167,7 +168,8 @@ def metadata(raw, product, a):
         n = len(h['ID'])
         # The raw adapter checks that parameters is explicitly source by field.
         wanted = {'ra', 'dec', 'n', 're', 'pa', 'baratio'}
-        names = h['parameters_name'].asstr()[:]
+        names = [v.decode('utf-8') if isinstance(v, (bytes, np.bytes_)) else str(v)
+                 for v in h['parameters_name'][:]]
         columns = {name.lower(): h['parameters'][:, j] for j, name in enumerate(names)
                    if name.lower() in wanted}
         cat = h.get('catalog', h)
@@ -457,12 +459,29 @@ def plan(a):
                 catalog = paired.get('catalog', paired)
                 if 'parameters_desi' not in catalog or 'ID' not in catalog:
                     raise ValueError(f'{product} lacks CESS catalogue IDs or morphology')
-        first = load_bayesed_source(raw, source_row=0, sed_dataset=a.sed_dataset)
         with h5py.File(raw, 'r') as h:
             rows = rows_for(len(h['ID']), a)
+            if 'best_fit' not in h or not isinstance(h['best_fit'], h5py.Group):
+                raise ValueError(f'{raw} lacks original BayeSED best_fit group')
+            candidates = sorted(name for name in h['best_fit'] if name.startswith('spec_'))
+        dataset_path = None
+        for probe_row in rows:
+            try:
+                first = load_bayesed_source(raw, source_row=probe_row, sed_dataset=a.sed_dataset)
+                dataset_path = first.provenance['arrays']['fnu']['dataset_path']
+                break
+            except InvalidSourceRow:
+                continue
+        if dataset_path is None:
+            if a.sed_dataset is not None:
+                dataset_path = '/' + str(a.sed_dataset).strip('/')
+            elif len(candidates) == 1:
+                dataset_path = '/best_fit/' + candidates[0]
+            else:
+                raise ValueError(f'{raw}: explicit --sed-dataset required; candidates={candidates!r}')
         jobs.append(dict(raw=signature(raw), product=signature(product) if product else None,
                          row_start=rows.start, row_stop=rows.stop, n_selected=len(rows),
-                         dataset=first.provenance['arrays']['fnu']['dataset_path']))
+                         dataset=dataset_path))
     config = {k: v for k,v in vars(a).items() if k not in (
         'bayesed_input', 'cess_product', 'dry_run', 'resume', 'overwrite', 'manifest', 'output_dir')}
     config['output_dir'] = str(a.output_dir.resolve()) if a.output_dir else None
