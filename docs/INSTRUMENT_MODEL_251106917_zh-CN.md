@@ -2,7 +2,7 @@
 
 [English](INSTRUMENT_MODEL_251106917.md) | [简体中文](INSTRUMENT_MODEL_251106917_zh-CN.md)
 
-CESS `0.9.0`、科学 revision `20261027-D5` 的随包 GU/GV/GI 配置采用以下参考。波长范围与中央分辨本领来自 [Zhang 等《Mock Observations for the CSST Mission: Main Surveys – the Slitless Spectroscopy Simulation》，arXiv:2511.06917v2](https://arxiv.org/html/2511.06917#S2) 表1；它们是设计/模拟参考值，并非在轨实测仪器定标。
+CESS `1.0.0`（科学 revision `20261027-D5`）的随包 GU/GV/GI 配置采用以下参考。波长范围与中央分辨本领来自 [Zhang 等《Mock Observations for the CSST Mission: Main Surveys – the Slitless Spectroscopy Simulation》，arXiv:2511.06917v2](https://arxiv.org/html/2511.06917#S2) 表1；它们是设计/模拟参考值，并非在轨实测仪器定标。
 
 ## 参考参数与推导线宽
 
@@ -14,7 +14,7 @@ CESS `0.9.0`、科学 revision `20261027-D5` 的随包 GU/GV/GI 配置采用以�
 
 FWHM 一列由 CESS 按 `central_wl/Res` 计算，不是论文独立列出的测量量。论文将 R 定义在中央波长处，没有提供完整的波长相关 LSF、Gaussian 轮廓测量，或光学 PSF 与像元响应的明确分解。
 
-有关配置片段如下，须放入完整仪器 JSON，不能作为独立配置文件使用。资源路径的处理见[用户指南](USER_GUIDE_zh-CN.md#5-配置文件资源与路径)。
+有关配置片段如下，须放入完整仪器 JSON，不能作为独立配置文件使用。资源路径的处理见[用户指南](USER_GUIDE_zh-CN.md)。
 
 ```json
 {
@@ -85,7 +85,7 @@ $$
 
 GU 中，模板在约 **3522.65 Å** 以上比目标更宽。默认 `template_lsf_broader_policy=preserve` 在这些位置不再增加额外展宽，保留输入宽度，并提示目标未达到；不会锐化输入。选择 `error` 可拒绝这种情况；若需要更窄的响应，必须提供分辨率足够高的输入。已声明模板模型后，“LSF未知”的警告会消失，但“模板比目标更宽”的另一条提示仍保留。
 
-其余输入模式 `unknown`、`delta`、`fwhm_rest` 的定义见[科学模型](SCIENCE_MODELS_zh-CN.md#2-响应积分像元与分辨率)。仅凭波长采样间隔，不能判断模板属于其中哪一种响应。
+其余输入模式 `unknown`、`delta`、`fwhm_rest` 的定义见[科学模型](SCIENCE_MODELS_zh-CN.md)。仅凭波长采样间隔，不能判断模板属于其中哪一种响应。
 
 ## 保留的资源与观测约定
 
@@ -99,6 +99,6 @@ Throughput FITS、GEMS统计、预存形态profile和天空背景谱保留原有
 
 没有新模型键的外部配置仍采用早期 `fixed_fwhm` 仪器、`legacy` 采样和 `indices` 窗口约定；在该仪器模式下，`*_dlambda` 控制宽度，旧 `*_Res` 仅作描述。随包新默认值通过显式配置选择，不会在读取旧配置时自动转换为本参考模型。
 
-输出 schema 仍为 structured 3.0 或兼容2.5。模型改变由科学revision `20261027-D5`、有效配置及provenance标识，实际波长几何存入各产品。比较结果时须保留这些信息：软件版本同为 `0.9.0` 不代表科学设置相同。
+输出 schema 仍为 structured 3.0 或兼容 2.5。该仪器模型由科学 revision `20261027-D5`、有效配置及 provenance 标识，实际波长几何存入各产品。比较不同批次的结果时请保留这些溯源信息。
 
 保留既有产品。D5重算应使用新输出目录和新manifest，不能用改变后的代码续跑旧科学revision的清单。Gravity批次也应在新运行目录重新prepare，之后仅在输入、配置、资源和软件身份不变时续跑；操作见[Gravity作业数组指南](../scripts/gravity/ARRAY_zh-CN.md)。

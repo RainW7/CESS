@@ -124,7 +124,7 @@ def install_source(repo):
     import cess
     from cess.contracts import REPAIR_REVISION
     require(Path(cess.__file__).resolve().parent == repo / "src/cess", "Wrong imported CESS source")
-    require(cess.__version__ == "0.9.0", "This helper requires CESS 0.9.0")
+    require(cess.__version__ == "1.0.0", "This helper requires CESS 1.0.0")
     require(REPAIR_REVISION == "20261027-D5", "Unexpected CESS scientific revision")
 
 
@@ -251,7 +251,7 @@ def prepare(args):
         output=str(output), python=sys.executable, runner=str(runner), runner_sha256=runner_digest,
         config=str(run_dir / "config.json"), config_sha256=sha256(run_dir / "config.json"),
         source_hashes=source_hashes(repo), resource_hashes=resources, runtime=runtime_identity(),
-        version="0.9.0", revision="20261027-D5", seed=args.seed, groups=groups,
+        version="1.0.0", revision="20261027-D5", seed=args.seed, groups=groups,
         mode="standard", output_layout="structured", all_effects=True, workers_per_task=1)
     write_json(run_dir / "plan.json", plan)
     digest = sha256(run_dir / "plan.json")

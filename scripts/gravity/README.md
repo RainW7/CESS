@@ -4,33 +4,30 @@
 
 For thousands of independent catalogues, use the [whole-file job-array workflow](ARRAY.md), with survey-specific memory requests and a separate output, log, and resume manifest for each input. The `cess.pbs` workflow below is for smaller single-node batches with user-configured resources.
 
-These scripts run CESS on a PBS compute node. Preflight expects `0.9.0 / 20261027-D5`; deploy that source version in a Python 3.12 Linux environment and run preflight before submitting a job.
+These scripts run CESS on a PBS compute node. Preflight expects `1.0.0 / 20261027-D5`; deploy that source version in a Python 3.12 Linux environment and run preflight before submitting a job. For 2D raw BayeSED simulations, see `slitless2d_bayesed_batch.py` and `slitless2d_bayesed.pbs` in this directory.
 
-## Deploy the D5 source package
+## Deploy the v1.0.0 source package
 
-The Gravity login node has been confirmed to use glibc 2.17. Follow the [Linux installation steps](../../docs/INSTALL.md#gravity--linux-with-glibc-217) using the compatibility revision, rather than an older artifact requiring newer NumPy/SciPy/h5py wheels. Linux platform markers select the compatible core versions automatically; D5 physical parameters are unchanged.
+The Gravity login node uses glibc 2.17. Follow the [Linux installation steps](../../docs/INSTALL.md#gravity--linux-with-glibc-217); Linux platform markers automatically select glibc 2.17-compatible NumPy/SciPy/h5py wheels without changing physical parameters.
 
 `prepare` atomically writes the campaign's `catalogue_array.py`, verifies its bytes, and executes `--help` before publishing a plan and PBS scripts. PBS independently checks that the frozen helper is nonempty and matches its SHA256 before execution. Python exits with status 0 for an empty script, so scheduler exit status alone does not establish success: also check `status/<survey>/<index>.json`, logs, and the complete product. If the frozen helper is empty or damaged, retain the logs, stop old jobs, and prepare a fresh run directory; do not edit plan checksums manually.
 
 Jobs depend on the code and dependency identity captured during preparation. Updating the repository does not update existing campaigns. Keep the source and environment used by active jobs unchanged, and deploy updates after those jobs finish.
 
-Upload the D5 `cess-0.9.0.tar.gz` and its matching `SHA256SUMS` to a separate deployment directory on the server. The package version remains 0.9.0: check the scientific revision when upgrading, because the filename alone does not distinguish D4 from D5. Run these commands from the directory containing the archive:
+Clone or upload the CESS v1.0.0 source tree (or `cess-1.0.0.tar.gz`) to a clean deployment directory on the server and install it into a Python 3.12 environment:
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf cess-0.9.0.tar.gz
-cd cess-0.9.0
+git clone https://github.com/RainW7/CESS.git
+cd CESS
 conda create -n cess python=3.12 pip -y  # Only when creating the environment for the first time.
 conda activate cess
 python -m pip install .
-python -c 'from cess.contracts import REPAIR_REVISION; print(REPAIR_REVISION)'
+python -c 'import cess; from cess.contracts import REPAIR_REVISION; print(cess.__version__, REPAIR_REVISION)'
 ```
 
-The last command must print `20261027-D5`. In an environment with CESS already installed, replace the installation command with `python -m pip install --force-reinstall --no-deps .`, provided the existing dependencies meet the requirements; then run `python -m pip check`. Wait for running jobs to finish before replacing their source or environment. Do not copy a Mac Conda environment to Linux.
+The last command must print `1.0.0 20261027-D5`. In an environment with CESS already installed, replace the installation command with `python -m pip install --force-reinstall --no-deps .`, provided the existing dependencies meet the requirements; then run `python -m pip check`. Wait for running jobs to finish before replacing their source or environment. Do not copy a Mac Conda environment to Linux.
 
-`cess-gravity-D5-20261029.tar.gz` is the portable Gravity bundle containing the Linux dependency compatibility and frozen-runner protection revisions, extracted into `CESS-v0.9.0-D5`; enter that directory to use the same installation commands. It includes the resources, examples, documentation, and job scripts, so no older morphology libraries or throughput files are needed.
-
-D5 updates the three band ranges, central resolving powers, and output sampling; see the [instrument model](../../docs/INSTRUMENT_MODEL_251106917.md). The default BayeSED template is treated as Gaussian R=300, retaining and warning about the broader template at the red end of GU under `preserve`. A D4 manifest cannot resume a D5 run: follow the [array guide](ARRAY.md) to `prepare` a fresh directory and pilot one complete file per survey. Interrupted D5 jobs can still resume using their original manifests.
+The 1D engine uses the arXiv:2511.06917v2 three-band ranges, central resolving powers, and output sampling; see the [instrument model](../../docs/INSTRUMENT_MODEL_251106917.md). For 2D raw BayeSED simulations on Gravity, use `slitless2d_bayesed_batch.py` and `slitless2d_bayesed.pbs` (see the [2D user guide](../../docs/SLITLESS2D_GUIDE.md)). Manifests from earlier versions cannot resume a v1.0.0 run; prepare a fresh run directory when upgrading. Interrupted v1.0.0 jobs can resume using their original manifests.
 
 ## Single-node preflight and small batches
 
@@ -46,7 +43,7 @@ export CESS_CONFIG=/path/to/config/emulator_parameters.json
 export CESS_INPUT=/path/to/data/catalogue_001.hdf5
 export CESS_OUTPUT=/path/to/results/run001/catalogue_001
 export CESS_MANIFEST=/path/to/manifests/run001/catalogue_001.json
-export CESS_EXPECTED_VERSION=0.9.0 CESS_EXPECTED_REVISION=20261027-D5
+export CESS_EXPECTED_VERSION=1.0.0 CESS_EXPECTED_REVISION=20261027-D5
 export CESS_CPUS=1 CESS_WORKERS=1 CESS_SEED=1214
 unset CESS_CHUNK_SIZE CESS_MEMORY_BUDGET_GIB
 export CESS_MODE=standard CESS_OUTPUT_LAYOUT=structured CESS_RESUME=0

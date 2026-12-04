@@ -2,7 +2,7 @@
 
 [English](MGE_MODELS.md) | [简体中文](MGE_MODELS_zh-CN.md)
 
-This guide applies to CESS v0.9.0. This is an optional one-dimensional model: default runs use the packaged legacy library and do not require generating an MGE library first. See [scientific models](SCIENCE_MODELS.md) for execution and unit conventions.
+This guide applies to CESS v1.0.0. This is an optional one-dimensional model: default runs use the packaged legacy library and do not require generating an MGE library first. See [scientific models](SCIENCE_MODELS.md) for execution and unit conventions.
 
 ## 1. Generate a small source basis
 

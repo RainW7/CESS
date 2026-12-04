@@ -1,45 +1,28 @@
-# CESS 版本变化
+# CESS 版本变更记录
 
 [English](CHANGELOG.md) | [简体中文](CHANGELOG_zh-CN.md)
 
+## v1.0.0 (2026-12-04)
+
+重大里程碑版本：在保持原有一维大样本模拟器（`cess`）完全兼容的基础上，正式集成**二维多级次无缝光谱正演建模、展源星系运动学恢复、全芯片/12 芯片指向模拟与 2D→1D 最优光谱提取引擎（`cess.slitless2d`）**。
+
+### 新增二维无缝光谱引擎 (`cess.slitless2d`)
+- **官方 CSST MSC v3.0 定标资源**：在 `src/cess/slitless2d/data/csst_msc_sim_v3/` 随包内置 12 块光谱芯片的 24 套光栅配置、120 条分级别透过率（`0, +1, +2, -1, -2`）、官方天光光谱、芯片机械几何及 `FieldDistModel_v2.0` 焦平面畸变模型。
+- **高精度数值积分与光学建模**：实现任意实数 Sérsic $n \in [0.5, 8]$ 的精确 Gauss-Jacobi 径向积分、PSF 自适应分环、2× 过采样可分离 FFT 静态连续谱卷积、非高斯二维光学 PSF（`CSSTOpticalPSF`、`FITS2DPSFOptics` 及对接国家天文台 PCA 库的 `CSSTSLSPSFInterp`），以及带边缘平滑切线延拓的高阶视场畸变。
+- **三类输入与多级次正演**：支持参数化星系、CESS 1D 模拟产物与原始未卷积 BayeSED HDF5 光谱三种入口，完整渲染 `0, +1, +2, +3, -1, -2` 多级次二维图像。
+- **展源盘星系运动学与系统误差分析**：提供连续源平面正演拟合（`fit_kinematics_2d`、`fit_multiroll_kinematics_2d`，含两阶段无偏 IRLS、Gauss-Newton 误差传递、`GV+GI` 独立振幅联合与自由 `[N II]/Hα` 拟合）、模型无关 PV 质心提取、PSF 波前像差容限诊断、五档拥挤场联合退混、团块 H II 盘/核球+盘与恒星 Balmer 吸收/径向 `[N II]/Hα` 梯度模块，以及 CSST 宽/深场产率与 Tully-Fisher 偏差预研工具。
+- **全芯片 / 12 芯片模拟与 2D→1D 提取**：多进程并行全尺寸 `9232 × 9216` 单芯片及 12 芯片天球指向模拟，包含 `split_x = 3685` 双光栅接缝源平面切分、视场外入画源与 16 通道/饱和溢流/宇宙线/坏像元及 5-bit `DQ` 掩膜；提供 2D→1D Boxcar 与 Horne 最优光谱提取、0 级孔径/Kron/2D 匹配滤波测光以及与 CESS 1D 的定量信噪比对标。
+- **Gravity 集群原始 BayeSED 2D 批量脚本**：新增 `scripts/gravity/slitless2d_bayesed_batch.py` 与 `slitless2d_bayesed.pbs`，并在 Gravity 集群真实 BayeSED 与配对 CESS 1D 产物上完成实测验证。
+
+### 文档与打包升级
+- 面向普通科研用户全面梳理并重写中英文文档（`README`、`QUICKSTART`、`USER_GUIDE`、`SCIENCE_MODELS`、`SLITLESS2D_GUIDE`、`RELEASE_NOTES_v1.0.0`），聚焦科学原理与实用流程。
+- 在 `docs/slitless2d_reports/` 完整归档 v2–v7 六份二维专项技术报告与全部 20 张配套图表。
+- 完整保留既有 CESS 1D 模拟流程、HDF5 schema 3.0 格式及 `src/cess/data/` 随包资源兼容性。
+
+---
+
 ## v0.9.0
 
-- Gravity 准备阶段增加冻结脚本的回读和命令行入口核验，PBS 执行前独立校验 SHA256，避免空 Python 脚本以退出码 0 被误判为模拟成功。
-
-- Linux 核心依赖采用 NumPy 2.2.6、SciPy 1.15.3、h5py 3.14.0，支持 Python 3.12 / glibc 2.17 预编译包；其他平台保留原组合。新增 Gravity 无界面安装依赖清单及禁止依赖源码编译的安装方法，D5 物理参数不变。
-
-### 科学 revision 20261027-D5
-
-- 依据 arXiv:2511.06917v2 表1更新随包 GU/GV/GI 波长范围和中央分辨本领；
-  constant-FWHM Gaussian 响应和每分辨单元四像元采样是显式的一维近似。
-- 输入模板采用 Gaussian R=300 模型；GU 中模板已宽于目标的部分保留原宽度，
-  不进行锐化，并根据实际波长确定分析窗口。假设见[仪器模型](docs/INSTRUMENT_MODEL_251106917_zh-CN.md)。
-- 软件版本仍为 `0.9.0`，本科学 revision 与此前 D4 产品须区分；
-  重新计算使用新的输出目录和 manifest。
-
-### 安装与运行
-
-- 将一维模拟器组织为 Python 3.12 的 `src/cess` 软件包。
-- 提供 `cess simulate`、`cess el-detect` 和 `cess merge`，支持文件、目录、
-  glob、源行区间和显式分片。
-- 默认每输入文件输出一份完整光谱 HDF5；`-j` 控制文件/分片并发，
-  `--threads-per-worker` 控制数值库线程请求。
-- 增加中英文 HDF5 桌面浏览器，支持逐源光谱、变量绘图、筛选后 CSV 导出、
-  图片保存和自适应工作区。
-- 提供中英文安装、命令和用户指南、可运行示例及 Gravity/PBS 脚本。
-
-### 数值处理
-
-- 改进光子/响应积分、读出噪声及波长重采样；保留负的背景扣除后涨落，
-  保存相邻像元协方差。
-- 异常输入保留 ID 和源行，以 `data_mask=2` 及可解码的 `input_quality_flags`
-  标记，不修改输入星表。
-- 修复进程等待、无效源参数复用、结果行错位、空发射线结果和参数表维度问题。
-- 区分测光模型与观测量、零级通带积分、本征参考峰、探测候选及谱线窗口测量。
-- 支持显式提取约定及可选 MGE 联合 strip 提取。
-
-### 产品与复现
-
-- 默认使用结构化 HDF5 schema 3.0，同时支持显式 schema 2.5 输出及统一只读接口。
-- 记录原始源行、配置、输入/源码/资源身份和分量随机流；续跑前校验 manifest。
-- 分片合并无需重新模拟，按原始行序写出并重映射发射线源行引用。
+- 重构为 Python 3.12 软件包（`src/cess`），提供 `cess simulate`、`cess el-detect`、`cess merge` 命令行及中英文桌面浏览器 `cess-viewer`。
+- 依据 arXiv:2511.06917v2 更新 GU/GV/GI 波段范围（2550–4100 / 4000–6400 / 6200–10000 Å）与中心分辨本领（287 / 232 / 207），采用 $R = 300$ BayeSED 模板 LSF 约定。
+- 引入分片并行与断点续跑、结构化 HDF5 schema 3.0、波长定标误差协方差传播（`paired-wce`）、七波段及零级合成测光、发射线检测与流量测量、正值 MGE strip 形态展宽，以及 Gravity 集群 PBS 批量运行脚本。

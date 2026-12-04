@@ -2,7 +2,7 @@
 
 [English](OUTPUT_LAYOUT.md) | [简体中文](OUTPUT_LAYOUT_zh-CN.md)
 
-This document applies to CESS v0.9.0. Schema 3.0 organizes storage and access;
+This document applies to CESS v1.0.0. Schema 3.0 organizes storage and access;
 compatible schema 2.5 output remains available. Read parameter tables and
 spectral fields by name, units, `axis_order`, and `definition` attributes.
 See the [user guide](USER_GUIDE.md) for the interpretation of common quantities.

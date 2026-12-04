@@ -2,7 +2,7 @@
 
 [English](MGE_MODELS.md) | [简体中文](MGE_MODELS_zh-CN.md)
 
-适用于CESS v0.9.0。这是可选的一维模型；默认运行使用随包旧库，无需先生成MGE库。运行与单位约定见[科学模型](SCIENCE_MODELS_zh-CN.md)。
+适用于 CESS v1.0.0。这是可选的一维模型；默认运行使用随包旧库，无需先生成 MGE 库。运行与单位约定见[科学模型](SCIENCE_MODELS_zh-CN.md)。
 
 ## 1. 生成一个小型源基底
 

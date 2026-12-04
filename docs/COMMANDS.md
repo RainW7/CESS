@@ -1,4 +1,4 @@
-# CESS 0.9.0: Bash Command Guide
+# CESS 1.0.0: Bash Command Guide
 
 [English](COMMANDS.md) | [简体中文](COMMANDS_zh-CN.md)
 
@@ -68,7 +68,7 @@ This installs CESS, its core dependencies, and the sampling and plotting depende
 To install a downloaded local wheel in the same environment:
 
 ```bash
-python -m pip install /path/to/downloads/cess-0.9.0-py3-none-any.whl
+python -m pip install /path/to/downloads/cess-1.0.0-py3-none-any.whl
 ```
 
 This wheel command requests only the core dependencies. For plotting or sampling, install the corresponding extras as explained in the installation guide.
@@ -338,7 +338,7 @@ cess simulate -i /path/to/data/input.hdf5 -o /path/to/results/resumable \
 
 If the second combination has already created a manifest, add `--resume` when executing the run.
 Strict identity checks cover input contents and paths, complete configuration, resources, source code, seed, mode, switches, layout, output location, source interval, and chunk plan.
-After a source-code upgrade, an old development manifest cannot be resumed as the same 0.9.0 run. Existing complete products remain readable according to their schemas;
+After a source-code upgrade, an older-version manifest cannot be resumed as the same 1.0.0 run. Existing complete products remain readable according to their schemas;
 they do not need to be recalculated solely to change a software version label.
 Worker count, thread requests, and memory budget are scheduling settings and may be adjusted. They do not bypass scientific task identity checks.
 Investigate a damaged manifest or identity mismatch. Use new run locations for new settings rather than editing a manifest to bypass checks.

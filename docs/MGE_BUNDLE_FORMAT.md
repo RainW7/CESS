@@ -1,6 +1,6 @@
 # Positive marginal bundle format, version 1
 
-This document describes the format implemented by CESS v0.9.0 in
+This document describes the format implemented by CESS v1.0.0 in
 `cess.morphology.generator` and `cess.morphology.bundle`. Creation and use are
 explained in the [MGE guide](MGE_MODELS.md). This is an experimental source
 approximation with explicit assumptions, not an instrument calibration.

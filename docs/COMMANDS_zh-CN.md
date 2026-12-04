@@ -1,4 +1,4 @@
-# CESS 0.9.0：Bash 命令手册
+# CESS 1.0.0：Bash 命令手册
 
 [English](COMMANDS.md) | [简体中文](COMMANDS_zh-CN.md)
 
@@ -68,7 +68,7 @@ python -m pip check
 若安装的是下载的本地 wheel，可在同一环境执行：
 
 ```bash
-python -m pip install /path/to/downloads/cess-0.9.0-py3-none-any.whl
+python -m pip install /path/to/downloads/cess-1.0.0-py3-none-any.whl
 ```
 
 这个 wheel 命令只请求核心依赖；需要绘图/抽样功能时按安装指南安装相应 extras。
@@ -338,7 +338,7 @@ cess simulate -i /path/to/data/input.hdf5 -o /path/to/results/resumable \
 
 因此，如果已用第二种方式创建了清单，实际执行时应加 `--resume`。
 输入内容/路径、完整配置、资源、源码、seed、模式、开关、布局、输出位置、源区间和chunk都受严格身份核验。
-源码升级后不能把旧开发版manifest当作0.9.0同一任务续跑；旧的完整产品仍可按其schema读取，
+源码升级后不能把旧版本 manifest 当作 1.0.0 同一任务续跑；旧的完整产品仍可按其schema读取，
 不必仅为更换软件版本号重算已经完成的产品。
 worker数、线程请求和内存预算属于调度设置，可以调整；它们不会取消对科学任务身份的核验。
 清单损坏或身份不匹配时应查明原因，新配置使用新任务位置，不手改清单绕过检查。
