@@ -71,6 +71,7 @@ CESS 的主要用途包括星系样本可观测性评估、谱信噪比分布研
 | 结果读取与展示 | 统一 reader、光谱展示、分层抽样、子集导出和分片合并 | 参数按字段名和单位读取；合并无需重新模拟 |
 | HDF5 桌面浏览器 | 结构/数据浏览、逐源光谱、X-Y绘图和CSV/图片导出 | 可选Tk界面，支持中英文，输入文件只读 |
 | 进阶形态工具 | 正值 MGE 库生成、核验，以及可选联合 strip 一维提取 | 使用前需显式声明孔径、PSF/LSF 等约定 |
+| 二维无缝建模 (`cess.slitless2d`) | 多级次（0..+3, -1, -2）二维正演、展源盘星系旋转曲线恢复、拥挤场退混、全芯片/12 芯片指向模拟、2D→1D 最优提取与 0/1 级 SNR 对标 | 独立子包，内置 `csst_msc_sim v3.0` 配置/畸变与二维光学 PSF；不改动 1D 运行时及 `src/cess/data/` |
 
 现代 `simulate` 的四个科学开关 **默认均关闭**：`--morphology`、`--wavelength-error`、
 `--photometry`、`--emission-lines`。需要哪些效应，应在命令中明确启用；
@@ -278,12 +279,13 @@ CESS/
 │   ├── lines/          # 峰检测、匹配和窗口测量
 │   ├── pipeline/       # standard/paired/EL流程及公共结果整理
 │   ├── io/             # HDF5产品、选择、原子写出、清单与抽样
-│   └── data/           # 包内默认配置与仪器/形态资源
+│   ├── slitless2d/     # 二维多级次正演、运动学恢复、拥挤退混、全芯片模拟与提取
+│   └── data/           # 包内默认一维配置与仪器/形态资源
 ├── tests/              # 数值、契约、兼容性和工作流测试
 ├── requirements/       # 当前Python3.12依赖分层
 ├── examples/           # 可公开的小型接口示例
-├── scripts/gravity/    # 服务器预检与PBS任务脚本
-└── docs/               # 安装、使用、输出格式与模型定义
+├── scripts/gravity/    # 一维与二维 BayeSED 集群预检及 PBS 作业脚本
+└── docs/               # 安装、使用、输出格式、模型定义及 2D 技术报告存档
 ```
 
 ## 8. 运行与并行计算
@@ -343,7 +345,10 @@ CPU和内存资源仍需通过服务器实际支持的PBS指令申请。当前�
   当前没有按观测时间和太阳相对几何标定的黄道光模型。
 - 延展源形态、有限孔径、PSF、模板LSF与仪器LSF需采用一致定义。MGE/strip 模式仍含
   空间分布与SED可分、无色梯度及指定PSF形式等近似。
-- 当前快速一维流程不包含整场二维源重叠污染、CCD边缘投影及真实二维提取过程。
+- 当前快速一维流程不包含整场二维源重叠污染、CCD边缘投影及真实二维提取过程；
+  如需二维多级次场景模拟、拥挤场退混、展源盘星系旋转曲线恢复与 2D→1D 最优提取，请使用独立的
+  `cess.slitless2d` 子包（详见[二维技术报告存档](docs/slitless2d_reports/README.md)与
+  [中文用户指南第 13 节](docs/USER_GUIDE_zh-CN.md#13-二维无缝光谱建模星系运动学与全芯片模拟-cessslitless2d)）。
 
 ## 10. 文档与许可
 
@@ -358,6 +363,7 @@ CPU和内存资源仍需通过服务器实际支持的PBS指令申请。当前�
 - [Python3.12环境与复现](docs/INSTALL_zh-CN.md)。
 - [Gravity操作说明](scripts/gravity/README_zh-CN.md)：用户预检、服务器资源设置和qsub。
 - [Gravity批量星表作业](scripts/gravity/ARRAY_zh-CN.md)：按文件分发的 MzLS/DECaLS 作业数组、完整文件试跑及失败恢复。
+- [二维无缝光谱技术报告存档（v2–v7）](docs/slitless2d_reports/README.md)与[二维工作流说明](docs/SLITLESS2D_WORKFLOW_zh-CN.md)：多级次 2D 正演、运动学恢复、PSF 容限、拥挤退混、巡天产率、形态系统误差、全芯片/12 芯片模拟及 Gravity 原始 BayeSED 实测。
 - [版本变化](CHANGELOG_zh-CN.md)。
 - [MIT 许可证](LICENSE)与[随包资源说明](RESOURCE_NOTICE_zh-CN.md)。
 
