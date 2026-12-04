@@ -62,6 +62,7 @@ or a scientific completeness calibration.
 | Product tools | Unified reader, plotting, stratified sampling, subset export and chunk merging | Named fields and units; merging does not recalculate spectra |
 | Desktop HDF5 viewer | Structure/data browser, per-source spectra, X-Y plots and CSV/figure export | Optional Tk interface; English/Chinese; opens inputs read-only |
 | Advanced morphology | Positive MGE libraries and optional joint-strip extraction | Explicit aperture and PSF/LSF assumptions required |
+| 2D slitless modeling (`cess.slitless2d`) | Multi-order (0..+3, -1, -2) 2D forward modeling, disk rotation-curve recovery, crowding deblending, full-CCD / 12-chip simulation, 2D→1D optimal extraction & 0th/1st-order SNR | Separate subpackage using `csst_msc_sim v3.0` configs/distortion & 2D optical PSF; leaves 1D runtime and `src/cess/data/` untouched |
 
 The four optional `simulate` switches are **off by default**:
 `--morphology`, `--wavelength-error`, `--photometry` and `--emission-lines`.
@@ -270,12 +271,13 @@ CESS/
 │   ├── lines/          # detection, matching and window measurements
 │   ├── pipeline/       # standard/paired/line pipelines and collection
 │   ├── io/             # products, selections, atomic writes, manifests and sampling
-│   └── data/           # default configuration and resources
+│   ├── slitless2d/     # 2D multi-order rendering, kinematics, crowding, full-CCD & extraction
+│   └── data/           # default 1D configuration and resources
 ├── tests/              # numerical, contract, compatibility and workflow checks
 ├── requirements/       # Python 3.12 dependency profiles
 ├── examples/           # public interface examples
-├── scripts/gravity/    # preflight and PBS payload
-└── docs/               # installation, operation, formats and models
+├── scripts/gravity/    # 1D & 2D BayeSED preflight and PBS payloads
+└── docs/               # installation, operation, formats, models & 2D technical reports
 ```
 
 ## 8. Batch runs and parallelism
@@ -336,7 +338,10 @@ host and does not distribute work across nodes with MPI.
   definitions. MGE/strip assumes separable SED/spatial structure, achromatic
   morphology and the specified PSF form.
 - The fast 1D path excludes full-field spectral contamination, CCD-edge projection
-  and extraction from a realistic 2D scene.
+  and extraction from a realistic 2D scene. For 2D multi-order scenes, crowding
+  deblending, galaxy rotation-curve recovery and 2D→1D optimal extraction, use
+  the separate `cess.slitless2d` subpackage (see [2D technical reports](docs/slitless2d_reports/README.md)
+  and [User guide Section 13](docs/USER_GUIDE.md#13-2d-slitless-modeling-kinematics-and-full-ccd-simulation-cessslitless2d)).
 
 ## 10. Documentation and licensing
 
@@ -351,6 +356,7 @@ host and does not distribute work across nodes with MPI.
 - [Morphology/MGE](docs/MGE_MODELS.md) and [bundle format](docs/MGE_BUNDLE_FORMAT.md)
 - [Gravity/PBS](scripts/gravity/README.md)
 - [Gravity catalogue arrays](scripts/gravity/ARRAY.md): per-file MzLS/DECaLS jobs, full-catalogue pilots, and recovery.
+- [2D slitless technical reports (v2–v7)](docs/slitless2d_reports/README.md) and [2D research notes](docs/SLITLESS2D_RESEARCH.md): multi-order 2D forward modeling, kinematics, crowding, survey forecasts, morphology systematics, full-CCD/12-chip simulation, and Gravity BayeSED validation.
 - [Changelog](CHANGELOG.md) and [release notes](docs/RELEASE_NOTES_v0.9.0.md)
 - [MIT license](LICENSE) and [resource notice](RESOURCE_NOTICE.md)
 - [简体中文首页](README_zh-CN.md)

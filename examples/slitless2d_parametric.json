@@ -1,0 +1,20 @@
+{
+  "schema": "cess.slitless2d.v1",
+  "description": "Explicit synthetic 0/1/2 orders; separate continuum and gas; no CSST calibration",
+  "detector": {"shape_yx": [81, 241], "origin_xy": [-120, -40], "pixel_scale_arcsec": 0.074},
+  "observation": {"area_cm2": 30000, "exposure_s": 600, "background_e_per_pixel": 132, "read_noise_e": 10, "seed": 20261103},
+  "sampling": {"radial_order": 48, "azimuthal_order": 128, "cutoff_re": 8, "max_wave_step_A": 20, "line_order": 7},
+  "instrument": {
+    "type": "explicit",
+    "psf": {"sigma_x_ref_pixel": 1, "sigma_y_ref_pixel": 1},
+    "orders": [
+      {"order": 0, "response": {"wave_A": [7000, 9000], "efficiency": [0.03, 0.03]}, "geometry": {"lambda0_A": 8000, "dlambda_dp": 3800, "xoff": -95}},
+      {"order": 1, "response": {"wave_A": [7000, 9000], "efficiency": [0.35, 0.35]}, "geometry": {"lambda0_A": 8000, "dlambda_dp": 10, "xoff": 0}},
+      {"order": 2, "response": {"wave_A": [7000, 9000], "efficiency": [0.05, 0.05]}, "geometry": {"lambda0_A": 8000, "dlambda_dp": 5, "xoff": 70}}
+    ]
+  },
+  "sources": [{"id": "synthetic_disk", "position": {"xy": [0, 0]}, "components": [
+    {"name": "stellar_continuum", "morphology": {"re_pixel": 4, "n": 1, "axis_ratio": 0.5, "pa_deg": 35}, "spectrum": {"type": "flat_fnu", "ab_mag": 21, "range_A": [6500, 9500]}},
+    {"name": "Halpha_gas", "morphology": {"re_pixel": 4.5, "n": 1, "axis_ratio": 0.5, "pa_deg": 35}, "spectrum": {"type": "line", "rest_wavelength_A": 6562.8, "redshift": 0.219, "flux_erg_cm2_s": 1e-14}, "rotation": {"vmax_km_s": 200, "rt_pixel": 2.5, "inclination_deg": 60}, "sigma_v_km_s": 30}
+  ]}]
+}

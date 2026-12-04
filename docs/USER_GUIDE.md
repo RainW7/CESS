@@ -575,3 +575,30 @@ Source and documentation use the [MIT license](../LICENSE). Bundled resources an
 
 For short commands see the [quick start](QUICKSTART.md); for Bash syntax and step-by-step commands see the [command guide](COMMANDS.md).
 `-i/-o/-j` are aliases of `--input/--output/--workers`, and `simulate --all-effects` enables all four optional science switches without changing their individual defaults.
+
+## 13. 2D slitless modeling, kinematics, and full-CCD simulation (`cess.slitless2d`)
+
+`cess.slitless2d` is a self-contained 2D slitless spectroscopy subpackage that complements the fast 1D pipeline without altering the 1D runtime or the packaged `src/cess/data/` resource closure. Official `csst-sims/csst_msc_sim` (`release_v3.0`, `e1da914c`) grating configs, per-grating throughputs, sky emission, chip definitions, and `FieldDistModel_v2.0` focal-plane distortion tables are packaged under `src/cess/slitless2d/data/csst_msc_sim_v3/`.
+
+### Core capabilities and Python entry points
+
+- **Instrument presets & single-galaxy multi-order rendering**: `get_csst_preset` (`csst_msc_v3`, `cess_v09`), `simulate_parametric_galaxy`, `load_cess_1d_source`, and `simulate_from_cess_1d` support orders `0, +1, +2, +3, -1, -2`, Gauss-Jacobi radial quadrature for arbitrary Sérsic $n \in [0.5, 8]$, adaptive rings, 2× separable FFT continuum rendering, non-Gaussian 2D optical PSF (`CSSTOpticalPSF`, `FITS2DPSFOptics`, and `CSSTSLSPSFInterp` for external NAOC `SLS_PSF_PCA_fp`), and high-order field distortion (`CSSTFieldDistortion`).
+- **Disk rotation-curve recovery & systematics**: `FastMultiLineRenderer`, `extract_pv_curve`, `fit_kinematics_2d`, `fit_multiroll_kinematics_2d` (including `independent_visit_amplitudes=True` for multi-band `GV+GI` and `fit_nii_ratio=True`), `fit_crowded_kinematics_2d`, `fit_crowded_multiroll_kinematics_2d`, plus morphology/metallicity systematics (`ClumpyDiskSpec`, `BulgeDiskSpec`, `RadialNIIGradientSpec`) and survey yield / Tully-Fisher forecast helpers (`forecast.py`).
+- **Full-CCD / 12-chip simulation, detector effects & 2D→1D extraction**: `render_ccd_field` (parallel worker-pool rendering, dual-grating inward dispersion at `split_x=3685`, split-seam partitioning, off-detector inflow, `CSSTDetectorEffects` 16-channel/saturation/CR/bad-pixel/5-bit `DQ`), `simulate_12chip_pointing`, `extract_1d_spectrum` (Boxcar & Horne optimal), `measure_0th_order_snr`, and `compare_2d_extraction_to_cess1d`.
+
+### CLI and Gravity 2D BayeSED batch runner
+
+```bash
+# Built-in 2D CLI help and parametric multi-order example
+python -m cess.slitless2d --help
+python -m cess.slitless2d multiorder --band GI --orders 0,1,2,3 --ab-mag 18.5 --output gi_demo.fits
+
+# Gravity cluster raw BayeSED 2D batch runner (stamps or pointing mode)
+python scripts/gravity/slitless2d_bayesed_batch.py \
+  --bayesed-input /path/to/CSST_mock_spec_phot_sedlib \
+  --cess-product /path/to/cess_1d_products \
+  --mode stamps --bands GU GV GI --max-sources 12 --compare-cess1d \
+  --output-dir /path/to/slitless2d_out --dry-run
+```
+
+For PBS submission on Gravity, configure the absolute environment variables documented at the top of `scripts/gravity/slitless2d_bayesed.pbs`. Complete quantitative benchmarks and verification reports (v2–v7, plus Gravity real-BayeSED live verification) are archived in [docs/slitless2d_reports/README.md](slitless2d_reports/README.md).

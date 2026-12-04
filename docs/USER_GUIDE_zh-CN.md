@@ -448,3 +448,30 @@ paired-wce的光谱页显示基础分支，`*_wce` 可在结构或X-Y页查看�
 源码和文档采用[MIT许可](../LICENSE)，随包资源范围和来源见[资源说明](../RESOURCE_NOTICE_zh-CN.md)及[资源清单](RESOURCE_MANIFEST.json)。
 
 常用快捷命令见[快速上手](QUICKSTART_zh-CN.md)，Bash语法与逐项操作见[命令手册](COMMANDS_zh-CN.md)：`-i/-o/-j`分别等价`--input/--output/--workers`；`simulate --all-effects`同时启用四开关，原默认不变。
+
+## 13. 二维无缝光谱建模、星系运动学与全芯片模拟 (`cess.slitless2d`)
+
+`cess.slitless2d` 是与快速一维流程并行解耦的二维无缝光谱子包，不改动原有 1D 运行时逻辑及 `src/cess/data/` 的 17 文件资源闭包。随包官方 `csst-sims/csst_msc_sim`（`release_v3.0`, `e1da914c`）12 芯片 24 光栅配置、级次透过率、官方天光与 `FieldDistModel_v2.0` 高阶视场畸变数据位于 `src/cess/slitless2d/data/csst_msc_sim_v3/`。
+
+### 核心能力与 Python 入口
+
+- **仪器预设与单源多级次正演**：`get_csst_preset`（`csst_msc_v3`、`cess_v09`）、`simulate_parametric_galaxy`、`load_cess_1d_source` 与 `simulate_from_cess_1d`，支持 `0, +1, +2, +3, -1, -2` 多级次、任意实数 Sérsic $n \in [0.5, 8]$ 的精确 Gauss-Jacobi 积分、自适应分环、2× 可分离 FFT 静态连续谱渲染、非高斯二维光学 PSF（`CSSTOpticalPSF`、`FITS2DPSFOptics` 及对接外部 `SLS_PSF_PCA_fp` 的 `CSSTSLSPSFInterp`）和高阶视场畸变（`CSSTFieldDistortion`）。
+- **展源盘星系旋转曲线恢复与系统误差**：`FastMultiLineRenderer`、`extract_pv_curve`、`fit_kinematics_2d`、`fit_multiroll_kinematics_2d`（支持跨波段 `GV+GI` 独立振幅与自由 `[N II]/Hα` 拟合）、`fit_crowded_kinematics_2d` / `fit_crowded_multiroll_kinematics_2d`，以及团块 H II 盘、核球+盘与恒星 Balmer 吸收、径向金属丰度梯度（`morphology.py`）和 CSST 巡天产率/Tully-Fisher 预测模块（`forecast.py`）。
+- **全芯片 / 12 芯片模拟、探测器效应与 2D→1D 提取**：`render_ccd_field`（多进程并行、`split_x=3685` 对向双光栅接缝切分、入画源、16 通道/饱和/宇宙线/坏像元与 5-bit `DQ` 掩膜）、`simulate_12chip_pointing`、`extract_1d_spectrum`（Boxcar 与 Horne 最优提取）、`measure_0th_order_snr` 及 `compare_2d_extraction_to_cess1d`。
+
+### 命令行与 Gravity 集群 2D BayeSED 批量运行
+
+```bash
+# 查看内置 2D 子包命令并运行参数化多级次示例
+python -m cess.slitless2d --help
+python -m cess.slitless2d multiorder --band GI --orders 0,1,2,3 --ab-mag 18.5 --output gi_demo.fits
+
+# Gravity 集群原始 BayeSED 2D 批量脚本（支持 stamps 与 pointing 模式）
+python scripts/gravity/slitless2d_bayesed_batch.py \
+  --bayesed-input /path/to/CSST_mock_spec_phot_sedlib \
+  --cess-product /path/to/cess_1d_products \
+  --mode stamps --bands GU GV GI --max-sources 12 --compare-cess1d \
+  --output-dir /path/to/slitless2d_out --dry-run
+```
+
+在 Gravity 集群通过 PBS 提交时，可参考 `scripts/gravity/slitless2d_bayesed.pbs` 头部环境变量说明（已通过 `SLITLESS2D_DRY_RUN=1` 与真实 `1058_MzLS` BayeSED 实测）。完整定量验证报告（v2–v7 与 Gravity 实测汇总）存档于 [docs/slitless2d_reports/README.md](slitless2d_reports/README.md)。

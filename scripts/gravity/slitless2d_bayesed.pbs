@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+#PBS -N cess_slitless2d
+#PBS -j oe
+# Select site-confirmed settings before submission:
+##PBS -q QUEUE
+##PBS -l nodes=1:ppn=4
+##PBS -l mem=32gb,walltime=24:00:00
+set -Eeuo pipefail
+
+: "${CESS_REPO:?Set absolute CESS_REPO}"
+: "${SLITLESS2D_PYTHON:?Set absolute SLITLESS2D_PYTHON}"
+: "${SLITLESS2D_OUTPUT_DIR:?Set absolute SLITLESS2D_OUTPUT_DIR}"
+SLITLESS2D_BAYESED_DIR="${SLITLESS2D_BAYESED_DIR:-/home/cossim/CSSTMOCK/slitless/wenrun/CSST_mock_spec_phot_sedlib}"
+SLITLESS2D_LOG_DIR="${SLITLESS2D_LOG_DIR:-$SLITLESS2D_OUTPUT_DIR/logs}"
+for path in "$CESS_REPO" "$SLITLESS2D_PYTHON" "$SLITLESS2D_OUTPUT_DIR" "$SLITLESS2D_BAYESED_DIR" "$SLITLESS2D_LOG_DIR"; do
+    [[ "$path" = /* ]] || { printf 'Expected absolute path: %s\n' "$path" >&2; exit 2; }
+done
+mkdir -p -- "$SLITLESS2D_LOG_DIR"
+job_tag="${PBS_JOBID:-local}"
+job_tag="${job_tag//[^a-zA-Z0-9_.-]/_}"
+log=$(mktemp "$SLITLESS2D_LOG_DIR/slitless2d.$(date -u +%Y%m%dT%H%M%SZ).$job_tag.XXXXXX")
+printf 'Log: %s\n' "$log"
+exec >>"$log" 2>&1
+trap 'rc=$?; printf "Exit %s at %s\n" "$rc" "$(date -u +%FT%TZ)"' EXIT
+printf 'Started %s\n' "$(date -u +%FT%TZ)"
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+cd -- "$CESS_REPO"
+export PYTHONPATH="$CESS_REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+command=("$SLITLESS2D_PYTHON" "$CESS_REPO/scripts/gravity/slitless2d_bayesed_batch.py"
+    --bayesed-input "$SLITLESS2D_BAYESED_DIR" --output-dir "$SLITLESS2D_OUTPUT_DIR"
+    --mode "${SLITLESS2D_MODE:-stamps}" --bands "${SLITLESS2D_BANDS:-GI}" --workers "${SLITLESS2D_WORKERS:-4}")
+if [[ -n "${SLITLESS2D_CESS_PRODUCT:-}" ]]; then command+=(--cess-product "$SLITLESS2D_CESS_PRODUCT"); fi
+if [[ -n "${SLITLESS2D_SED_DATASET:-}" ]]; then command+=(--sed-dataset "$SLITLESS2D_SED_DATASET"); fi
+for flag in "${SLITLESS2D_DRY_RUN:-0}" "${SLITLESS2D_RESUME:-1}" "${SLITLESS2D_DETECTOR_EFFECTS:-0}" "${SLITLESS2D_ALL_12_CHIPS:-0}"; do
+    [[ "$flag" == 0 || "$flag" == 1 ]] || { printf 'Expected 0 or 1, got %s\n' "$flag" >&2; exit 2; }
+done
+if [[ "${SLITLESS2D_RESUME:-1}" == 1 ]]; then command+=(--resume); fi
+if [[ "${SLITLESS2D_DETECTOR_EFFECTS:-0}" == 1 ]]; then command+=(--detector-effects); fi
+if [[ "${SLITLESS2D_ALL_12_CHIPS:-0}" == 1 ]]; then command+=(--all-12-chips); fi
+printf 'Preflight'; printf ' %q' "${command[@]}" --dry-run; printf '\n'
+"${command[@]}" --dry-run
+if [[ "${SLITLESS2D_DRY_RUN:-0}" == 0 ]]; then "${command[@]}"; fi

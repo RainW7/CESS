@@ -1,0 +1,102 @@
+{
+  "schema": "cess.slitless2d.experiment.v1",
+  "instrument": {
+    "type": "explicit",
+    "psf": {
+      "sigma_x_ref_pixel": 1.7,
+      "sigma_y_ref_pixel": 1
+    },
+    "orders": [
+      {
+        "order": 1,
+        "response": {
+          "wave_A": [
+            6200,
+            10000
+          ],
+          "efficiency": [
+            0.35,
+            0.35
+          ]
+        },
+        "geometry": {
+          "lambda0_A": 8000,
+          "dlambda_dp": -9.6
+        }
+      }
+    ]
+  },
+  "settings": {
+    "pixel_scale_arcsec": 0.074,
+    "area_cm2": 30000,
+    "exposure_s": 600,
+    "background_e_per_pixel": 132,
+    "read_noise_e": 10,
+    "source_xy": [
+      0,
+      0
+    ],
+    "rest_ew_A": 200,
+    "sigma_v_km_s": 30,
+    "vproj_grid_km_s": [
+      -400,
+      -350,
+      -300,
+      -250,
+      -200,
+      -150,
+      -100,
+      -50,
+      0,
+      50,
+      100,
+      150,
+      200,
+      250,
+      300,
+      350,
+      400
+    ],
+    "rt_grid_over_re": [
+      0.25,
+      0.4,
+      0.6,
+      0.9,
+      1.4,
+      2.2,
+      3.5
+    ],
+    "truth_rt_over_re": 0.6,
+    "fit_sampling": {
+      "radial_order": 48,
+      "azimuthal_order": 128,
+      "cutoff_re": 8,
+      "max_wave_step_A": 20,
+      "line_order": 7
+    },
+    "truth_sampling": {
+      "radial_order": 96,
+      "azimuthal_order": 192,
+      "cutoff_re": 8,
+      "max_wave_step_A": 10,
+      "line_order": 11
+    },
+    "gate_weighted_l2_max": 0.1,
+    "trials": 100,
+    "calibration_trials": 200,
+    "validation_null_trials": 100,
+    "false_positive_alpha": 0.01,
+    "seed": 2026110301,
+    "validate_full_grid": true
+  },
+  "cases": [
+    {
+      "ab_mag": 19,
+      "redshift": 0.2,
+      "re_arcsec": 0.3,
+      "pa_deg": 30,
+      "vmax_km_s": 200
+    }
+  ],
+  "description": "Portable synthetic recovery experiment. Conditional fixed morphology/PSF, free projected speed and Rt; use independent null calibration."
+}
