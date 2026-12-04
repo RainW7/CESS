@@ -2,7 +2,7 @@
 
 [English](INSTRUMENT_MODEL_251106917.md) | [简体中文](INSTRUMENT_MODEL_251106917_zh-CN.md)
 
-CESS `0.9.0`, scientific revision `20261027-D5`, uses the reference below for its packaged GU/GV/GI configuration. The wavelength limits and central resolving powers come from Table 1 of [Zhang et al., *Mock Observations for the CSST Mission: Main Surveys – the Slitless Spectroscopy Simulation*, arXiv:2511.06917v2](https://arxiv.org/html/2511.06917#S2). They are design/simulation reference values, not measurements of an operating instrument.
+CESS `1.0.0` (scientific revision `20261027-D5`) uses the reference below for its packaged GU/GV/GI configuration. The wavelength limits and central resolving powers come from Table 1 of [Zhang et al., *Mock Observations for the CSST Mission: Main Surveys – the Slitless Spectroscopy Simulation*, arXiv:2511.06917v2](https://arxiv.org/html/2511.06917#S2). They are design/simulation reference values, not measurements of an operating instrument.
 
 ## Reference values and derived widths
 
@@ -14,7 +14,7 @@ CESS `0.9.0`, scientific revision `20261027-D5`, uses the reference below for it
 
 The FWHM column is calculated by CESS as `central_wl/Res`; it is not a separate tabulated measurement. The paper defines R at the central wavelength. It does not supply a complete wavelength-dependent LSF, a Gaussian profile measurement, or a separation between optical PSF and pixel response.
 
-The relevant configuration fragment is shown below. It must be part of a complete instrument JSON; it is not a standalone configuration file. See the [user guide](USER_GUIDE.md#5-configuration-resources-and-paths) for resource-path handling.
+The relevant configuration fragment is shown below. It must be part of a complete instrument JSON; it is not a standalone configuration file. See the [user guide](USER_GUIDE.md) for resource-path handling.
 
 ```json
 {
@@ -85,7 +85,7 @@ where the expression is real. It subtracts the declared upstream smoothing varia
 
 In GU, the template exceeds the target width above about **3522.65 Å**. Default `template_lsf_broader_policy=preserve` adds zero extra broadening there, retains the input width, and warns that the target was not attained. It does not sharpen the input. Choose `error` to reject such a case; obtaining a narrower response requires a sufficiently high-resolution input. A known template model removes the `unknown`-LSF warning but does not suppress the distinct overbroad-template warning.
 
-The other supported input modes remain `unknown`, `delta`, and `fwhm_rest`; their definitions are in [scientific models](SCIENCE_MODELS.md#2-response-integration-pixels-and-resolution). Wavelength sampling alone does not determine any of these template responses.
+The other supported input modes remain `unknown`, `delta`, and `fwhm_rest`; their definitions are in [scientific models](SCIENCE_MODELS.md). Wavelength sampling alone does not determine any of these template responses.
 
 ## Retained resource and observing conventions
 
@@ -99,6 +99,6 @@ An overall Gaussian LSF before pixel integration does not settle whether a publi
 
 External configurations without the new model keys retain the earlier `fixed_fwhm` instrument, `legacy` sampling, and `indices` window contracts. Under that instrument mode, `*_dlambda` controls the width and old `*_Res` entries remain descriptive. The new packaged defaults are selected explicitly; loading an old configuration does not silently convert it to the reference model.
 
-The output schemas remain structured 3.0 or compatible 2.5. The changed model is identified by scientific revision `20261027-D5` and recorded configuration/provenance, with actual wavelength geometry stored in each product. Preserve that information when comparing products: matching software version `0.9.0` alone does not establish matching science settings.
+The output schemas remain structured 3.0 or compatible 2.5. The instrument-model revision is recorded as scientific revision `20261027-D5` alongside the effective configuration and provenance, with actual wavelength geometry stored in each product. Preserve that provenance when comparing products across runs.
 
 Retain existing products. For a D5 recalculation use a new output directory and a new manifest; an older scientific revision cannot be resumed under the changed code. Gravity campaigns must be prepared again in a new run directory, then resumed only with their frozen inputs, configuration, resources, and software identity. See the [Gravity array guide](../scripts/gravity/ARRAY.md).

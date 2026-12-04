@@ -28,6 +28,7 @@ include examples/README.md examples/README_zh-CN.md examples/make_toy_input.py
 include cess_h5_viewer.py
 include scripts/gravity/README.md scripts/gravity/README_zh-CN.md
 include scripts/gravity/preflight.sh scripts/gravity/cess.pbs
+include scripts/gravity/slitless2d_bayesed.pbs scripts/gravity/slitless2d_bayesed_batch.py
 include scripts/gravity/catalogue_array.py scripts/gravity/ARRAY.md scripts/gravity/ARRAY_zh-CN.md
 include docs/QUICKSTART.md docs/QUICKSTART_zh-CN.md
 include docs/USER_GUIDE.md docs/USER_GUIDE_zh-CN.md
@@ -39,6 +40,8 @@ include docs/SCIENCE_MODELS.md docs/SCIENCE_MODELS_zh-CN.md
 include docs/INSTRUMENT_MODEL_251106917.md docs/INSTRUMENT_MODEL_251106917_zh-CN.md
 include docs/MGE_MODELS.md docs/MGE_MODELS_zh-CN.md docs/MGE_BUNDLE_FORMAT.md
 include docs/RELEASE_NOTES_v0.9.0.md docs/RELEASE_NOTES_v0.9.0_zh-CN.md
+include docs/RELEASE_NOTES_v1.0.0.md docs/RELEASE_NOTES_v1.0.0_zh-CN.md
+include docs/SLITLESS2D_GUIDE.md docs/SLITLESS2D_GUIDE_zh-CN.md
 include docs/RESOURCE_MANIFEST.json
 include docs/migration_py312_20261023/requirements-macos-arm64-py312.lock
 

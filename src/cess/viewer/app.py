@@ -8,6 +8,7 @@ in ``cess.viewer.data``; normal CESS simulation imports never load this GUI.
 
 from __future__ import annotations
 
+from .._version import __version__
 from .data import (ProductModel, Variable, decode, fmt_num, attr_to_text, human_bytes,
                    write_csv, validate_export_path)
 from .expressions import filter_mask
@@ -3432,7 +3433,7 @@ class App(tk.Tk):
             self.nav_buttons.append(button)
         bottom = ttk.Frame(sidebar, style="Sidebar.TFrame")
         bottom.pack(side="bottom", fill="x")
-        ttk.Label(bottom, text=tf("只读浏览 · v0.9.0", "Read-only · v0.9.0"), style="Sidebar.Muted.TLabel").pack(anchor="w", padx=8, pady=(0, 12))
+        ttk.Label(bottom, text=tf(f"只读浏览 · v{__version__}", f"Read-only · v{__version__}"), style="Sidebar.Muted.TLabel").pack(anchor="w", padx=8, pady=(0, 12))
         for label, lang in (("EN", "en"), ("简中", "zh")):
             ttk.Button(bottom, text=label, width=5, style="Nav.TButton",
                        command=lambda value=lang: self._switch_language(value)).pack(side="left", padx=2)

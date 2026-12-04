@@ -1,141 +1,146 @@
-# CESS v0.9.0 快速开始
+# CESS v1.0.0 快速开始
 
 [English](QUICKSTART.md) | 简体中文
 
-本页给出常用操作的最短流程。逐项参数和产品定义见[用户指南](USER_GUIDE_zh-CN.md)，
-路径、换行、日志及更多可复制例子见[Bash 命令指南](COMMANDS_zh-CN.md)。
-`/path/to/...` 是占位路径，须替换为自己的实际位置；所有示例使用已激活的 Python3.12 环境。
+本页帮助您在 5 分钟内跑通 **一维大样本模拟器（`cess`）** 与 **二维多级次/运动学引擎（`cess.slitless2d`）**。完整参数说明与科研案例见[中文用户指南](USER_GUIDE_zh-CN.md)和[二维无缝建模指南](SLITLESS2D_GUIDE_zh-CN.md)。
 
-## 1. 安装并检查环境
+---
 
-以下从已经下载或解压的 CESS 源码根目录安装，要求终端已能使用 Conda：
+## 1. 安装 CESS（Python 3.12）
 
 ```bash
-conda create -n cess python=3.12 pip
+conda create -n cess python=3.12 pip -y
 conda activate cess
 cd /path/to/CESS
 python -m pip install '.[tools,plot]'
-python -m pip check
-python -c 'import sys, cess; print(sys.executable, cess.__version__, cess.__file__)'
-cess --version
-cess --help
+cess --version   # 1.0.0
 ```
 
-安装本版后软件版本应为 `0.9.0`。已有环境直接激活，不要重复创建。
-不使用 Conda、从 wheel/sdist 安装或升级旧安装时，按[安装指南](INSTALL_zh-CN.md)操作。
-Conda 和 venv 任选一种；venv 不出现在 `conda env list` 中。
-以上命令从下载的源码目录安装。
+如需在 Linux/HPC 集群（如 glibc 2.17）离线安装或启用图形界面（`viewer`），见[安装指南](INSTALL_zh-CN.md)。
 
-## 2. 用微型示例熟悉输出
+---
 
-选择一个新的可写工作目录并进入它。以下文件名和目录均相对此工作目录：
+## 2. 一维大样本模拟（命令行）
+
+### 运行微型示例
 
 ```bash
-python /path/to/CESS/examples/make_toy_input.py toy.hdf5 --sources 4 --invalid-first
-cess simulate -i toy.hdf5 -o toy_results --all-effects --seed 1214
+mkdir -p cess_quickstart && cd cess_quickstart
+python /path/to/CESS/examples/make_toy_input.py toy.hdf5 --sources 4
+cess simulate -i toy.hdf5 -o results_1d --all-effects --seed 1214
 ```
 
-这会得到 `toy_results/CSST_grism_toy_4.hdf5`，包含4行；第0行为故意设置的无效源，仍保留ID与行号。
-toy SED和参数是任意设定，仅供安装与接口演示，不用于科学定标。
+该命令生成 `results_1d/CSST_grism_toy_4.hdf5`，包含 GU/GV/GI 一维模拟光谱、七波段与零级测光以及发射线测量结果。
 
-## 3. 处理自己的完整星表
-
-下面是不同用途的命令模板，按需要选择。它们使用绝对路径，可从任意工作目录执行。
-先预览任务，再移除 `--dry-run` 运行；预览不要附加新的 `--manifest`：
+### 处理真实 BayeSED 星表
 
 ```bash
-cess simulate -i /path/to/input.hdf5 -o /path/to/new_results --all-effects --dry-run
-cess simulate -i /path/to/input.hdf5 -o /path/to/new_results --all-effects
+# 单文件模拟（先用 --dry-run 预览，再正式运行）
+cess simulate -i /path/to/input.hdf5 -o /path/to/output --all-effects --dry-run
+cess simulate -i /path/to/input.hdf5 -o /path/to/output --all-effects
+
+# 批量处理整个目录（2 进程并行，每输入文件输出一份完整 HDF5）
+cess simulate -i /path/to/catalog_dir -o /path/to/batch_out --all-effects -j 2
+
+# 大文件分片并行，再无损合并为单份完整 HDF5
+cess simulate -i /path/to/big.hdf5 -o /path/to/chunks --all-effects --chunk-size 1000 -j 4
+cess merge -i /path/to/chunks -o /path/to/merged/big_complete.hdf5 --input-source /path/to/big.hdf5
 ```
 
-未设置源区间或chunk时，计算完整文件，一份输入对应一份包含全部源的光谱HDF5。
-无效源保留原始行号、ID与质量标记，不修改原始星表。
+常用参数说明：
+- `--all-effects`：同时开启形态自展宽、波长定标误差、七波段测光和发射线检测（默认关闭以保持基础模拟高速运行）。
+- `--mode paired-wce`：同时输出共享噪声实现的“无/有波长误差”配对结果，便于定量对比波长定标系统误差。
+- `--source-start 0 --source-stop 50`：仅模拟第 0–49 行源。
+- `--manifest /path/to/run.json --resume`：大批量运行中断后安全续跑。
 
-目录输入会发现该目录直接包含的 `.hdf5` 和 `.h5` 文件。默认依次运行；
-内存足以同时容纳两个任务时，使用两个worker：
-
-```bash
-cess simulate -i /path/to/catalogues -o /path/to/new_batch --all-effects -j 2
-```
-
-每个worker一次计算一个文件，完成后领取下一个文件，仍是一输入一输出。
-`-j` 默认1，不自动使用全部CPU，也不自动拆分单个文件。
-CLI默认 `--threads-per-worker 1` 请求各数值库单线程，实际运行会显示并发摘要、PID和耗时。
-同时运行的大文件内存会累加；先用 `--dry-run` 查看估计，再提高并发，不能只按CPU数量设置worker。
-
-## 4. 常用选择
-
-| 选项 | 含义 |
-| --- | --- |
-| `--all-effects` | 同时开启形态、波长误差、七波段测光和发射线分析；四开关原默认均关闭 |
-| `--config /path/to/parameters.json` | 使用外部JSON；相对资源路径按JSON所在目录解析 |
-| `--source-start 100 --source-stop 120` | 只处理原始行100–119，零起点、stop不包含 |
-| `--seed 1214` | 显式随机种子；默认0 |
-| `--mode paired-wce` | 输出共享噪声的无/有波长误差对照 |
-| `--output-layout legacy` | 输出兼容schema2.5；现代入口默认分组式schema3.0 |
-| `--memory-budget-gib 16` | 按保守任务估计降低并发；不是实时RSS或硬内存限制 |
-
-首次小样本与正式全量任务使用不同的输出目录。现有同名产品不会被覆盖；
-如果一个任务的估计已超过预算，应减小chunk或使用内存足够的主机。
-
-## 5. 保存清单并续跑
-
-以下为同一任务的首次运行、停止后的只读预检和续跑；先确认旧worker全部停止。
-输入、输出、配置、科学开关、种子、区间和chunk必须一致：
-
-```bash
-cess simulate -i /path/to/input.hdf5 -o /path/to/run_results \
-  --all-effects --seed 1214 --manifest /path/to/run_results/run.json
-
-cess simulate -i /path/to/input.hdf5 -o /path/to/run_results \
-  --all-effects --seed 1214 --manifest /path/to/run_results/run.json --resume --dry-run
-
-cess simulate -i /path/to/input.hdf5 -o /path/to/run_results \
-  --all-effects --seed 1214 --manifest /path/to/run_results/run.json --resume
-```
-
-`--resume --dry-run` 是只读续跑核验；**新任务同时使用 `--dry-run --manifest` 会创建清单**。
-不需要清单时直接省略 `--manifest`。已更新源码、资源或配置的任务不能直接接用旧manifest。
-非常大的目录建议拆成独立批次或每输入一份manifest。
-
-## 6. 单个大文件的分片并行与合并
-
-以下以包含 `input.hdf5` 的工作目录为基准。先生成有限大小的分片，再合成一份完整文件：
-
-```bash
-cess simulate -i input.hdf5 -o chunks --all-effects --chunk-size 1000 -j 2
-cess merge -i chunks -o merged/complete.hdf5 --input-source input.hdf5 --dry-run
-cess merge -i chunks -o merged/complete.hdf5 --input-source input.hdf5
-```
-
-`merge` 按原始行顺序复制科学结果，校验覆盖与兼容性、重映射发射线源行引用，不重新模拟。
-最终文件自包含，不依赖原分片；合并输出须为新路径，放在分片目录之外。
-多个输入文件的分片必须分别选择和合并，不要把整目录不同星表的结果混为一个输入。
-
-## 7. 读取、展示与后处理
-
-在已安装环境中读取模拟文件：
+### 读取与可视化一维结果
 
 ```python
-from cess.io.products import open_product, read_product_summary
+from cess.io.products import open_product
 
-print(read_product_summary('/path/to/results/simulation.hdf5'))
-with open_product('/path/to/results/simulation.hdf5') as product:
-    ids = product.catalog['ID'][:]
-    wave = product.band('GV')['wave'][:]                # Angstrom
-    flux = product.band('GV')['flux_ujy_with_noise'][0]  # microJy
-    row = product.read_row(0)
+with open_product("results_1d/CSST_grism_toy_4.hdf5") as prod:
+    gi = prod.spectra["GI"]
+    wave = gi["wave"][:]        # 观测波长 [Angstrom]
+    flux = gi["flux_ujy"][0]    # 含噪观测流量密度 [uJy]
+    snr  = gi["snr"][0]         # 逐像元信噪比
 ```
 
-在第2节同一toy工作目录执行，下例绘制有效的第1行，并对既有产品独立进行发射线后处理：
+也可直接启动桌面图形浏览器交互式查看：
 
 ```bash
-python -m cess.cli.demo toy_results/CSST_grism_toy_4.hdf5 1 emissionline --save spectrum.png
-cess el-detect -i toy_results/CSST_grism_toy_4.hdf5 -o toy_lines
+cess-viewer results_1d/CSST_grism_toy_4.hdf5
 ```
 
-绘图需要 `plot` 依赖，抽样导出需要 `tools` 依赖。结果的字段、单位、掩膜和可用性按
-[输出布局](OUTPUT_LAYOUT_zh-CN.md)与用户指南读取；不能靠固定列号或数组长度猜测物理量。
+---
 
-服务器使用独立Linux环境与[Gravity脚本](../scripts/gravity/README_zh-CN.md)，先申请对应CPU/内存并做预检。
-PSF/LSF、背景、响应和科学选择函数的适用性仍需针对研究用途核实，见[科学模型说明](SCIENCE_MODELS_zh-CN.md)。
+## 3. 二维多级次模拟与光谱提取
+
+### 命令行一键生成多级次 2D FITS
+
+```bash
+python -m cess.slitless2d multiorder \
+  --band GI --preset csst_msc_v3 --orders 0,1,2,3 \
+  --ab-mag 18.5 --redshift 0.20 --re-arcsec 0.60 \
+  --pa-deg 90 --vmax 200 --line-complex Halpha_NII --rest-ew 80 \
+  --output gi_disk_2d.fits
+```
+
+### Python 端到端示例：2D 正演 + Horne 最优提取 + 0 级测光
+
+```python
+from cess.slitless2d import (
+    simulate_parametric_galaxy,
+    extract_1d_spectrum,
+    measure_0th_order_snr,
+)
+
+# 1. 使用 CSST MSC v3.0 二维光学 PSF 与视场畸变渲染 0、+1、+2、+3 级
+scene, order_images, prov, inst = simulate_parametric_galaxy(
+    band="GI",
+    preset="csst_msc_v3",
+    orders=(0, 1, 2, 3),
+    psf_mode="csst_optical_2d",
+    apply_field_distortion=True,
+    ab_mag=18.5,
+    redshift=0.20,
+    re_arcsec=0.50,
+    pa_deg=90.0,
+    vmax_km_s=200.0,
+    line_complex="Halpha_NII",
+    rest_ew_A=80.0,
+)
+
+# 2. 对 +1 级执行 Horne 最优权重 2D→1D 光谱提取
+source_xy = (6450.0, 4616.0)
+orders = {o.order: o for o in inst.make_order_factory(orders=(0, 1), side="right")(source_xy)}
+sci_minus_bkg = scene.observed_electrons - scene.background_electrons
+
+spec_1d = extract_1d_spectrum(
+    sci_minus_bkg,
+    scene.variance_electrons2,
+    order=orders[1],
+    source_xy=source_xy,
+    origin_xy=scene.origin_xy,
+    area_cm2=inst.area_cm2,
+    total_time_s=inst.total_exposure_s,
+    method="optimal",
+    spatial_profile_2d=order_images[1],
+)
+print(f"1 级 Horne 最优提取中位 S/N: {spec_1d['median_snr']:.2f}")
+
+# 3. 对 0 级执行二维匹配滤波最优测光
+phot_0 = measure_0th_order_snr(
+    sci_minus_bkg,
+    scene.variance_electrons2,
+    order0=orders[0],
+    source_xy=source_xy,
+    origin_xy=scene.origin_xy,
+    area_cm2=inst.area_cm2,
+    total_time_s=inst.total_exposure_s,
+    method="optimal",
+    template_2d=order_images[0],
+)
+print(f"0 级最优测光 S/N: {phot_0['snr']:.2f}, AB 星等: {phot_0['observed_mag']:.2f}")
+```
+
+如需进一步开展旋转盘运动学拟合（`fit_kinematics_2d`、`fit_multiroll_kinematics_2d`）、拥挤场联合退混或全芯片/12 芯片模拟，请继续阅读[二维无缝建模与运动学指南](SLITLESS2D_GUIDE_zh-CN.md)。

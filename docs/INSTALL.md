@@ -2,7 +2,7 @@
 
 [English](INSTALL.md) | [简体中文](INSTALL_zh-CN.md)
 
-This guide applies to the one-dimensional CESS v0.9.0 release. CESS requires Python >=3.12,<3.13.
+This guide applies to CESS v1.0.0 (1D + 2D slitless spectroscopy simulator). CESS requires Python >=3.12,<3.13.
 Download source or a distribution archive from the [CESS repository](https://github.com/RainW7/CESS). The commands below install from that source or archive.
 
 Use an interpreter and dependencies built for the target platform: Linux, macOS ARM64, or x86_64.
@@ -59,7 +59,7 @@ cess --help
 cess simulate --help
 ```
 
-Python should be 3.12.x, and installing this release should report `cess.__version__` as `0.9.0`.
+Python should be 3.12.x, and installing this release should report `cess.__version__` as `1.0.0`.
 `pip check` should report no broken requirements. The interpreter and CESS package paths should belong to the selected environment.
 Working help output confirms that the command entry point is available. Next run the [public toy example](../examples/README.md)
 before using your own catalogue. Installation checks do not validate the scientific model.
@@ -71,19 +71,19 @@ Replace the download paths with real files and choose one installation method:
 
 ```bash
 # Wheel: install CESS and its core dependencies.
-python -m pip install /path/to/dist/cess-0.9.0-py3-none-any.whl
+python -m pip install /path/to/dist/cess-1.0.0-py3-none-any.whl
 ```
 
 To include plotting and sampling, add extras to the wheel specification and quote the complete path:
 
 ```bash
-python -m pip install '/path/to/dist/cess-0.9.0-py3-none-any.whl[tools,plot]'
+python -m pip install '/path/to/dist/cess-1.0.0-py3-none-any.whl[tools,plot]'
 ```
 
 An sdist is a source archive. Extract it and install from its source directory, or install it directly:
 
 ```bash
-python -m pip install '/path/to/dist/cess-0.9.0.tar.gz[tools,plot]'
+python -m pip install '/path/to/dist/cess-1.0.0.tar.gz[tools,plot]'
 python -m pip check
 ```
 
@@ -97,7 +97,7 @@ From the source root, choose an installation command appropriate to your needs:
 
 | Installation command | Purpose |
 | --- | --- |
-| `python -m pip install .` | Core 1D simulation, product reading, chunk merging, and command-line tools |
+| `python -m pip install .` | Core 1D & 2D simulation, product reading, chunk merging, and command-line tools |
 | `python -m pip install '.[tools,plot]'` | Core plus sampling/export and plotting; suitable for typical interactive use |
 | `python -m pip install '.[render]'` | Also install GalSim for the relevant morphology rendering/library tools |
 | `python -m pip install '.[tools,plot,render,test]'` | Development, full tests, and the related optional tools |

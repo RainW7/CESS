@@ -2,7 +2,7 @@
 
 [English](INSTALL.md) | [简体中文](INSTALL_zh-CN.md)
 
-适用于 CESS v0.9.0 一维版本。软件要求 Python >=3.12,<3.13。
+适用于 CESS v1.0.0（一维与二维无缝光谱模拟器）。软件要求 Python >=3.12,<3.13。
 从[CESS仓库](https://github.com/RainW7/CESS)下载源码或发行包，再按以下步骤安装。
 
 Linux、macOS ARM64 和 x86_64 应分别使用对应平台的解释器与依赖，
@@ -58,7 +58,7 @@ cess --help
 cess simulate --help
 ```
 
-Python 版本应为 3.12.x；安装本版后 `cess.__version__` 应为 `0.9.0`。
+Python 版本应为 3.12.x；安装本版后 `cess.__version__` 应为 `1.0.0`。
 `pip check` 应无依赖冲突，解释器与 CESS 包路径应属于所选环境。
 帮助信息正常显示说明命令入口可用。接下来运行[公开 toy 示例](../examples/README_zh-CN.md)，
 再用自己的星表模拟；安装检查不替代科学模型验证。
@@ -70,19 +70,19 @@ Python 版本应为 3.12.x；安装本版后 `cess.__version__` 应为 `0.9.0`�
 
 ```bash
 # wheel：安装 CESS 与核心依赖。
-python -m pip install /path/to/dist/cess-0.9.0-py3-none-any.whl
+python -m pip install /path/to/dist/cess-1.0.0-py3-none-any.whl
 ```
 
 需要绘图和抽样时，wheel 也可带 extras，完整路径必须放在引号内：
 
 ```bash
-python -m pip install '/path/to/dist/cess-0.9.0-py3-none-any.whl[tools,plot]'
+python -m pip install '/path/to/dist/cess-1.0.0-py3-none-any.whl[tools,plot]'
 ```
 
 sdist 是源码压缩包，可解压后按源码目录安装，也可直接安装：
 
 ```bash
-python -m pip install '/path/to/dist/cess-0.9.0.tar.gz[tools,plot]'
+python -m pip install '/path/to/dist/cess-1.0.0.tar.gz[tools,plot]'
 python -m pip check
 ```
 
@@ -96,7 +96,7 @@ throughput、背景和形态资源随 CESS 包安装，常规一维运行无需�
 
 | 安装命令 | 用途 |
 | --- | --- |
-| `python -m pip install .` | 核心一维模拟、产品读取、分片合并及命令行 |
+| `python -m pip install .` | 核心一维与二维模拟、产品读取、分片合并及命令行 |
 | `python -m pip install '.[tools,plot]'` | 核心加抽样/导出与绘图，适合常规交互使用 |
 | `python -m pip install '.[render]'` | 额外安装 GalSim，供相关形态渲染/建库工具使用 |
 | `python -m pip install '.[tools,plot,render,test]'` | 开发、完整测试与相关可选工具 |
