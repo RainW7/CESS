@@ -20,7 +20,7 @@ include src/cess/data/emulator_parameters.json
 recursive-include src/cess/data/basic_file *.fits *.pkl
 recursive-include src/cess/data/csst_sls_tp *.fits
 recursive-include src/cess/data/csst_phot_tp *.fits
-recursive-include src/cess/slitless2d/data/csst_msc_sim_v3 *.json *.dat *.pickle *.conf *.fits
+recursive-include src/cess/slitless2d/data/csst_msc_sim_v3 *.md *.json *.dat *.pickle *.conf *.fits
 recursive-include requirements *.txt
 recursive-include tests *.py
 recursive-include tests/baselines *.tar.gz *.json

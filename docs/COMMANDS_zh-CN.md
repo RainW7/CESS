@@ -465,7 +465,7 @@ CESS拒绝覆盖同名科学产品，包括已有目标路径或符号链接；�
 
 ```bash
 python -s -B scripts/gravity/catalogue_array.py prepare \
-  -i /path/to/CESS_input --run-dir /path/to/runs/cess_v090_all
+  -i /path/to/CESS_input --run-dir /path/to/runs/cess_v100_all
 ```
 
 默认核对各 1,385 个文件，生成 `MzLS.pbs` 和 `DECaLS.pbs`；不自动提交。

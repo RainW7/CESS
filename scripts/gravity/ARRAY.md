@@ -29,7 +29,7 @@ cd /path/to/CESS
 
 python -s -B scripts/gravity/catalogue_array.py prepare \
   -i /path/to/CESS_input \
-  --run-dir /path/to/runs/cess_v090_all
+  --run-dir /path/to/runs/cess_v100_all
 ```
 
 The run directory must not already exist. The bundled instrument configuration is the default. Add `--config /path/to/emulator_parameters.json` to select your own configuration. To place products on another filesystem, add `-o /path/to/CESS_output_all`; this output directory must also be new, and products will use survey subdirectories beneath it. Preparation records the absolute path of the current Python interpreter; batch jobs use it directly without relying on shell activation.
@@ -50,8 +50,8 @@ Tasks are ordered by decreasing estimated memory within each survey, starting at
 A read-only task preview is available before submission:
 
 ```bash
-python /path/to/runs/cess_v090_all/catalogue_array.py run \
-  --plan /path/to/runs/cess_v090_all/plan.json \
+python /path/to/runs/cess_v100_all/catalogue_array.py run \
+  --plan /path/to/runs/cess_v100_all/plan.json \
   --group MzLS --index 1 --dry-run
 ```
 
@@ -60,8 +60,8 @@ A new-run preview creates no products or new CESS manifest. Computation uses `st
 ## Run two complete-file pilots
 
 ```bash
-qsub -t 1-1%1 /path/to/runs/cess_v090_all/MzLS.pbs
-qsub -t 1-1%1 /path/to/runs/cess_v090_all/DECaLS.pbs
+qsub -t 1-1%1 /path/to/runs/cess_v100_all/MzLS.pbs
+qsub -t 1-1%1 /path/to/runs/cess_v100_all/DECaLS.pbs
 ```
 
 The command-line array range overrides the full range while retaining the survey's resource request. Pilots use `normal`: a representative DECaLS run took about four hours locally, exceeding the three-hour `debug` limit.
@@ -75,7 +75,7 @@ If resource settings need adjustment before production, prepare a fresh run dire
 ```bash
 python -s -B /path/to/CESS/scripts/gravity/catalogue_array.py prepare \
   -i /path/to/CESS_input \
-  --run-dir /path/to/runs/cess_v090_all_larger \
+  --run-dir /path/to/runs/cess_v100_all_larger \
   --mzls-slots 32 --decals-slots 16 \
   --mzls-memory-gb 20 --decals-memory-gb 64 \
   --mzls-walltime 16:00:00 --decals-walltime 36:00:00
@@ -96,8 +96,8 @@ qstat -Bf
 After both pilots have stopped, submit the full arrays:
 
 ```bash
-qsub /path/to/runs/cess_v090_all/MzLS.pbs
-qsub /path/to/runs/cess_v090_all/DECaLS.pbs
+qsub /path/to/runs/cess_v100_all/MzLS.pbs
+qsub /path/to/runs/cess_v100_all/DECaLS.pbs
 
 qstat -tan -u "$USER"
 ```
@@ -107,11 +107,11 @@ The completed pilot task is verified through its original CESS manifest and skip
 If the site's current array-length limit is smaller, submit ranges sequentially using the same script:
 
 ```bash
-qsub -t 1-500%32 /path/to/runs/cess_v090_all/MzLS.pbs
+qsub -t 1-500%32 /path/to/runs/cess_v100_all/MzLS.pbs
 # Wait until the entire first range has stopped before submitting:
-qsub -t 501-1000%32 /path/to/runs/cess_v090_all/MzLS.pbs
+qsub -t 501-1000%32 /path/to/runs/cess_v100_all/MzLS.pbs
 # Wait until the second range has stopped before submitting:
-qsub -t 1001-1385%32 /path/to/runs/cess_v090_all/MzLS.pbs
+qsub -t 1001-1385%32 /path/to/runs/cess_v100_all/MzLS.pbs
 ```
 
 Use the same procedure for DECaLS. A slot limit applies to each submitted array: three simultaneous `%32` arrays permit 96 concurrent tasks for that survey. Administrators can set array-size, slot, user-queue, and user-run limits; see [Torque server parameters](https://docs.adaptivecomputing.com/torque/6-1-1/adminGuide/Content/topics/torque/13-appendices/serverParameters.htm).
@@ -121,8 +121,8 @@ CESS's process pool is local to one host. Torque distributes these independent f
 ## Progress and recovery
 
 ```bash
-python /path/to/runs/cess_v090_all/catalogue_array.py status \
-  --plan /path/to/runs/cess_v090_all/plan.json
+python /path/to/runs/cess_v100_all/catalogue_array.py status \
+  --plan /path/to/runs/cess_v100_all/plan.json
 ```
 
 This prints status counts and `retry_commands` for unfinished indices; it does not submit them. Status files are operational records. CESS `--resume` performs the actual product provenance, checksum, and structure verification.

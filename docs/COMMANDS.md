@@ -465,7 +465,7 @@ Activate the Python 3.12 `cess` environment on the server and run from the sourc
 
 ```bash
 python -s -B scripts/gravity/catalogue_array.py prepare \
-  -i /path/to/CESS_input --run-dir /path/to/runs/cess_v090_all
+  -i /path/to/CESS_input --run-dir /path/to/runs/cess_v100_all
 ```
 
 The defaults require 1,385 files of each survey and generate `MzLS.pbs` and `DECaLS.pbs` without submitting.
