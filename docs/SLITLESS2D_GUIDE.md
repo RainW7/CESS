@@ -195,3 +195,11 @@ python scripts/gravity/slitless2d_bayesed_batch.py \
 ```
 
 For full quantitative benchmarks, figures, and scientific conclusions across all sub-modules, see the [Archived 2D Technical Reports (v2–v7)](slitless2d_reports/README.md).
+
+---
+
+## 6. Upstream Instrument Calibration & Acknowledgments
+
+The default `csst_msc_v3` instrument preset (24 aXe grating configurations, 120 multi-order throughput FITS tables, 12-chip `chip_definition.json`, `FieldDistModel_v2.0` / `FieldDistModelGlobal_mainFP_v1.0` optical distortion models, and `sky_emiss_hubble_50_50_A.dat`) is adapted from the official **CSST Main Survey Camera Simulator (`csst-sims/csst_msc_sim`, `release_v3.0`, commit `e1da914c`)** developed by the **CSST Simulation Team (NAOC / CSST Science Data System)**.
+
+We gratefully acknowledge the CSST Simulation Team for providing these models. When publishing results generated with `cess.slitless2d`, please cite both CESS and the CSST slitless simulation reference paper (Zhang et al., [arXiv:2511.06917](https://arxiv.org/abs/2511.06917)). See [`src/cess/slitless2d/data/csst_msc_sim_v3/NOTICE.md`](../src/cess/slitless2d/data/csst_msc_sim_v3/NOTICE.md) and [RESOURCE_NOTICE.md](../RESOURCE_NOTICE.md) for the complete provenance record.

@@ -128,6 +128,9 @@ CESS/
 
 ---
 
-## Citation & License
+## Citation, Attribution & Acknowledgments
 
-CESS source code and documentation are released under the [MIT License](LICENSE). Official CSST slitless calibration files packaged under `src/cess/slitless2d/data/csst_msc_sim_v3/` originate from `csst-sims/csst_msc_sim` (`release_v3.0`, commit `e1da914c`); see [RESOURCE_NOTICE.md](RESOURCE_NOTICE.md) for data attribution.
+- **License**: CESS source code and documentation are released under the [MIT License](LICENSE).
+- **CSST Official Simulation Resources (`csst-sims/csst_msc_sim`)**: The 2D spectroscopic calibration files bundled under [`src/cess/slitless2d/data/csst_msc_sim_v3/`](src/cess/slitless2d/data/csst_msc_sim_v3/NOTICE.md) — including the 24 aXe grating configs (`CSST_{GU,GV,GI}{1..8}.conf`), 120 multi-order throughput FITS tables, 12-chip `chip_definition.json`, `FieldDistModel_v2.0` / `FieldDistModelGlobal_mainFP_v1.0` optical distortion models, and `sky_emiss_hubble_50_50_A.dat` — are adapted from **`csst-sims/csst_msc_sim`** (`release_v3.0`, commit `e1da914c`, `https://csst-tb.bao.ac.cn/code/csst-sims/csst_msc_sim`), developed by the **CSST Simulation Team (NAOC / CSST Science Data System)**.
+- **Reference Paper**: The packaged 1D GU/GV/GI band boundaries and central resolving powers adopt Table 1 of Zhang et al., *Mock Observations for the CSST Mission: Main Surveys – the Slitless Spectroscopy Simulation* ([arXiv:2511.06917](https://arxiv.org/abs/2511.06917)).
+- **Acknowledgments**: We gratefully acknowledge the **CSST Simulation Team** (`csst-sim` / `csst_msc_sim`), the earlier CSST 1D slitless simulator (`sls_1d_spec_master`), and the **BayeSED** synthetic galaxy SED catalogue framework. Full resource provenance and license details are documented in [RESOURCE_NOTICE.md](RESOURCE_NOTICE.md).

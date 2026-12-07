@@ -128,6 +128,9 @@ CESS/
 
 ---
 
-## 许可与资源声明
+## 许可、数据出处与致谢
 
-CESS 源码和文档采用 [MIT 许可协议](LICENSE)。`src/cess/slitless2d/data/csst_msc_sim_v3/` 随包的官方 CSST 光栅配置、透过率与畸变数据源自 `csst-sims/csst_msc_sim`（`release_v3.0`，提交 `e1da914c`），详细来源见[资源说明](RESOURCE_NOTICE_zh-CN.md)。
+- **代码许可**：CESS 源码和文档采用 [MIT 许可协议](LICENSE)。
+- **CSST 官方模拟配置与数据出处（`csst-sims/csst_msc_sim`）**：[`src/cess/slitless2d/data/csst_msc_sim_v3/`](src/cess/slitless2d/data/csst_msc_sim_v3/NOTICE.md) 随包的 24 套光栅 aXe 配置文件（`CSST_{GU,GV,GI}{1..8}.conf`）、120 份多级次透过率 FITS 文件、12 芯片焦面定义（`chip_definition.json`）、高阶视场畸变模型（`FieldDistModel_v2.0` / `FieldDistModelGlobal_mainFP_v1.0`）以及天光背景模板（`sky_emiss_hubble_50_50_A.dat`），均引用并整理自 **CSST 模拟团队（国家天文台 / CSST 科学数据系统）** 开发的官方模拟器 **`csst-sims/csst_msc_sim`**（`release_v3.0`，提交 `e1da914c`，`https://csst-tb.bao.ac.cn/code/csst-sims/csst_msc_sim`）。
+- **参考论文**：一维默认 GU/GV/GI 波段范围与中心分辨本领采用 Zhang 等《Mock Observations for the CSST Mission: Main Surveys – the Slitless Spectroscopy Simulation》（[arXiv:2511.06917](https://arxiv.org/abs/2511.06917)）表 1 的设计参考值。
+- **致谢**：衷心感谢 **CSST 模拟团队**（`csst-sim` / `csst_msc_sim`）、早期 CSST 无缝模拟工具（`sls_1d_spec_master`）以及 **BayeSED** 合成星系星表框架对本项目的支持。完整资源清单与归属说明见 [RESOURCE_NOTICE_zh-CN.md](RESOURCE_NOTICE_zh-CN.md)。

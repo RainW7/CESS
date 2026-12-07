@@ -29,7 +29,7 @@ cd /path/to/CESS
 
 python -s -B scripts/gravity/catalogue_array.py prepare \
   -i /path/to/CESS_input \
-  --run-dir /path/to/runs/cess_v090_all
+  --run-dir /path/to/runs/cess_v100_all
 ```
 
 `--run-dir` 必须是尚不存在的新目录。默认使用 CESS 随包配置；使用自己的仪器配置时，在同一命令后增加 `--config /path/to/emulator_parameters.json`。如需将产品存到另一块存储，增加 `-o /path/to/CESS_output_all`；该输出目录也必须尚不存在，两个类别将写到它下面的子目录。脚本记录本次调用的 Python 解释器绝对路径，PBS 计算时直接使用它，不依赖非交互 shell 中的 `conda activate`。
@@ -58,8 +58,8 @@ python -s -B scripts/gravity/catalogue_array.py prepare \
 只读预览某个任务：
 
 ```bash
-python /path/to/runs/cess_v090_all/catalogue_array.py run \
-  --plan /path/to/runs/cess_v090_all/plan.json \
+python /path/to/runs/cess_v100_all/catalogue_array.py run \
+  --plan /path/to/runs/cess_v100_all/plan.json \
   --group MzLS --index 1 --dry-run
 ```
 
@@ -68,8 +68,8 @@ python /path/to/runs/cess_v090_all/catalogue_array.py run \
 ## 3. 先试跑两个完整文件
 
 ```bash
-qsub -t 1-1%1 /path/to/runs/cess_v090_all/MzLS.pbs
-qsub -t 1-1%1 /path/to/runs/cess_v090_all/DECaLS.pbs
+qsub -t 1-1%1 /path/to/runs/cess_v100_all/MzLS.pbs
+qsub -t 1-1%1 /path/to/runs/cess_v100_all/DECaLS.pbs
 ```
 
 这里通过命令行将数组范围缩小为第一项，保留该类正式任务的资源申请。试跑使用 `normal` 队列；DECaLS 在本地已有约 4 小时的运行记录，不适合预设进 3 小时的 `debug` 队列。
@@ -83,7 +83,7 @@ qsub -t 1-1%1 /path/to/runs/cess_v090_all/DECaLS.pbs
 ```bash
 python -s -B /path/to/CESS/scripts/gravity/catalogue_array.py prepare \
   -i /path/to/CESS_input \
-  --run-dir /path/to/runs/cess_v090_all_larger \
+  --run-dir /path/to/runs/cess_v100_all_larger \
   --mzls-slots 32 --decals-slots 16 \
   --mzls-memory-gb 20 --decals-memory-gb 64 \
   --mzls-walltime 16:00:00 --decals-walltime 36:00:00
@@ -104,8 +104,8 @@ qstat -Bf
 确认试跑任务已经结束后，提交两个完整数组：
 
 ```bash
-qsub /path/to/runs/cess_v090_all/MzLS.pbs
-qsub /path/to/runs/cess_v090_all/DECaLS.pbs
+qsub /path/to/runs/cess_v100_all/MzLS.pbs
+qsub /path/to/runs/cess_v100_all/DECaLS.pbs
 
 qstat -tan -u "$USER"
 ```
@@ -115,11 +115,11 @@ qstat -tan -u "$USER"
 若当前站点或账户对单个数组长度的限制更小，可以分段提交同一个脚本：
 
 ```bash
-qsub -t 1-500%32 /path/to/runs/cess_v090_all/MzLS.pbs
+qsub -t 1-500%32 /path/to/runs/cess_v100_all/MzLS.pbs
 # 等这一段全部结束后，再提交下一段：
-qsub -t 501-1000%32 /path/to/runs/cess_v090_all/MzLS.pbs
+qsub -t 501-1000%32 /path/to/runs/cess_v100_all/MzLS.pbs
 # 等第二段全部结束后：
-qsub -t 1001-1385%32 /path/to/runs/cess_v090_all/MzLS.pbs
+qsub -t 1001-1385%32 /path/to/runs/cess_v100_all/MzLS.pbs
 ```
 
 DECaLS 同理。`%32` 的上限作用于每次提交的数组；同时提交三个区间会把该类上限提高到 96，而不是仍为 32。Torque 的数组长度、slot limit 和用户提交/运行数量可由管理员限制，见 [Torque 服务器参数](https://docs.adaptivecomputing.com/torque/6-1-1/adminGuide/Content/topics/torque/13-appendices/serverParameters.htm)。
@@ -129,8 +129,8 @@ CESS 的进程池只在当前节点运行。这里由 Torque 将独立文件分�
 ## 5. 查看进度与恢复
 
 ```bash
-python /path/to/runs/cess_v090_all/catalogue_array.py status \
-  --plan /path/to/runs/cess_v090_all/plan.json
+python /path/to/runs/cess_v100_all/catalogue_array.py status \
+  --plan /path/to/runs/cess_v100_all/plan.json
 ```
 
 状态命令汇总逐文件运行记录，并打印未完成项的 `retry_commands`。它不自行执行 `qsub`。状态摘要用于管理任务；真正的产品来源、校验和及结构核验由 CESS 的 `--resume` 完成。

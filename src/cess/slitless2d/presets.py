@@ -1,4 +1,12 @@
-"""Official CSST instrument presets (csst-sims v3.0 & CESS v0.9.0) and high-level 2D builders.
+"""Official CSST instrument presets (csst-sims/csst_msc_sim v3.0 & CESS 1D parity) and high-level 2D builders.
+
+Attribution: The packaged ``csst_msc_v3`` grating configurations, multi-order
+throughput curves, focal-plane chip definitions, field-distortion models, and
+sky background template are adapted from the official CSST Main Survey Camera
+Simulator ``csst-sims/csst_msc_sim`` (``release_v3.0``, commit ``e1da914c``;
+https://csst-tb.bao.ac.cn/code/csst-sims/csst_msc_sim), developed by the CSST
+Simulation Team (NAOC). See ``src/cess/slitless2d/data/csst_msc_sim_v3/NOTICE.md``
+and ``RESOURCE_NOTICE.md`` for full provenance and acknowledgments.
 
 Provides:
 1. ``CSSTInstrumentPreset`` aligned with ``csst-sims/csst_msc_sim`` ``release_v3.0``
@@ -265,11 +273,11 @@ def get_csst_preset(
           configs, per-grating efficiencies, 9216x9232 CCD, ``split_x=3685``,
           ``read_noise=4.5 e-/exp``, ``dark=0.02 e-/s/pix``, official multi-order
           Hubble sky spectrum.
-        - ``cess_v09``: CESS v0.9.0 1D parity preset using ``src/cess/data/csst_sls_tp``
+        - ``cess_v09``: CESS 1D parity preset using ``src/cess/data/csst_sls_tp``
           0th/1st-order throughputs and ``updated_bkg.fits`` sky integration, paired
-          with v3.0 trace polynomials and higher-order efficiencies.
+          with ``csst_msc_sim`` v3.0 trace polynomials and higher-order efficiencies.
         - ``sls_legacy``: Historical 2021 ``sls_1d_spec-master`` configuration and
-          README sky rates for direct comparison with v1 studies.
+          README sky rates for direct comparison with legacy studies.
     psf_mode : {'cess_ree80', 'csst_spec_ree80', 'v1_compat'}
         - ``cess_ree80`` (default): dispersion sigma_x from R (287/232/207) and
           spatial sigma_y from CESS REE80 (0.17"/0.19"/0.19" -> 1.28/1.43/1.43 pix).
@@ -278,7 +286,7 @@ def get_csst_preset(
           kernels with the band REE80 or the 0.30" specification target.
         - ``fits_2d`` loads a stamp or wavelength cube from psf_fits_path.
         - ``sls_pca`` interpolates the grating-specific data in psf_pca_dir.
-        - ``v1_compat``: ChatGPT v1 values (sigma_x=1.7, sigma_y=1.0 pix).
+        - ``v1_compat``: Legacy v1 compatibility PSF widths (sigma_x=1.7, sigma_y=1.0 pix).
     """
     b = band.upper()
     if b not in BAND_SPECS:
@@ -342,7 +350,7 @@ def get_csst_preset(
         default_split = 3685.0
         prov = {
             'preset': 'cess_v09',
-            'source': 'CESS v0.9.0 throughput/sky + csst_msc_sim v3.0 trace geometry',
+            'source': 'CESS 1D throughput/sky + csst-sims/csst_msc_sim v3.0 trace geometry',
             'psf_mode': psf_mode,
             'sky_model': 'CESS updated_bkg.fits integrated across orders 0,+1,+2,-1,-2',
         }

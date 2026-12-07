@@ -193,3 +193,11 @@ python scripts/gravity/slitless2d_bayesed_batch.py \
 ```
 
 完整的定量基准测试、方法学图表与科学结论详见[二维技术报告存档（v2–v7）](slitless2d_reports/README.md)。
+
+---
+
+## 6. 上游仪器配置出处与致谢
+
+默认 `csst_msc_v3` 仪器预设所使用的 24 套 aXe 光栅配置文件、120 份多级次透过率 FITS 文件、12 芯片焦面布局（`chip_definition.json`）、高阶光学视场畸变模型（`FieldDistModel_v2.0` / `FieldDistModelGlobal_mainFP_v1.0`）以及天光背景模板（`sky_emiss_hubble_50_50_A.dat`），均引用并整理自 **CSST 模拟团队（国家天文台 / CSST 科学数据系统）** 开发的官方模拟器 **`csst-sims/csst_msc_sim`**（`release_v3.0`，提交 `e1da914c`）。
+
+衷心感谢 CSST 模拟团队开放并提供上述仪器模型。使用 `cess.slitless2d` 发表科研成果时，建议同时引用 CESS 与 CSST 无缝光谱模拟参考论文（Zhang 等，[arXiv:2511.06917](https://arxiv.org/abs/2511.06917)）。完整文件溯源与归属声明见 [`src/cess/slitless2d/data/csst_msc_sim_v3/NOTICE.md`](../src/cess/slitless2d/data/csst_msc_sim_v3/NOTICE.md) 及 [RESOURCE_NOTICE_zh-CN.md](../RESOURCE_NOTICE_zh-CN.md)。
