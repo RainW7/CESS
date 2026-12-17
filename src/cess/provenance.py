@@ -33,3 +33,27 @@ def sha256_file(path):
 def code_sha256():
     """Return the absolute-path -> SHA256 map shared by runner and manifest."""
     return {str(path): sha256_file(path) for path in source_files()}
+
+
+def resource_identities(config, digest):
+    """Use the same path and order identities for publication and resume."""
+    import os
+    from cess.config import ADAPTIVE_MODES
+
+    def identity(path):
+        return dict(path=str(Path(path).resolve()), sha256=digest(path))
+
+    adaptive = config.get('spectral_extraction', {}).get('mode') in ADAPTIVE_MODES
+    result = {}
+    for name, value in config.items():
+        if name.endswith('_sky_order_paths'):
+            result[name] = [identity(path) for path in value]
+        elif adaptive and name in ('widthlib_pkl', 'heightlib_pkl'):
+            continue
+        elif (name.endswith(('_path', '_pkl')) and isinstance(value, (str, os.PathLike))
+              and Path(value).is_file()):
+            result[name] = identity(value)
+    if adaptive or config.get('photometry_aperture_model') == 'kron_elliptical':
+        from cess.morphology.fast_mge import BASIS_PATH
+        result['sersic_mge_1d_v11'] = identity(BASIS_PATH)
+    return result

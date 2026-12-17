@@ -5,16 +5,16 @@ pipeline.support or the engine facade; shared schema constants are leaf data.
 """
 from pathlib import Path
 import json
-import os
+from cess.config import ADAPTIVE_MODES
 import h5py
 import numpy as np
 from cess.instrument.spectral import target_fwhm, output_wavelengths, window_indices
 from cess.contracts import (SCHEMA_VERSION, REPAIR_REVISION, COVARIANCE_MODEL,
-    MGE_MORPHOLOGY_FIELDS, MGE_MORPHOLOGY_ATTRIBUTES, LINE_MEASUREMENT_DTYPE)
+    MGE_MORPHOLOGY_FIELDS, MGE_MORPHOLOGY_ATTRIBUTES, LINE_MEASUREMENT_DTYPE, NATIVE_COVARIANCE_MODEL)
 
 
 def write_spectral_extraction(handle, rows, parameters, profile_provenance):
-    """Record the achromatic aperture and equal-weight spatial noise area."""
+    """Record source-aligned extraction geometry, with a band axis for adaptive modes."""
     if len(rows) != len(handle['ID']):
         raise ValueError('Spectral extraction metadata is not aligned with root ID')
     group = handle.create_group('spectral_extraction')
@@ -28,7 +28,12 @@ def write_spectral_extraction(handle, rows, parameters, profile_provenance):
     group.attrs['profile_height_sum_definition'] = (
         'observed sum of selected legacy profile weights only; normalization unknown; '
         'not an all-source aperture fraction')
-    if parameters['spectral_extraction']['mode'] == 'mge_strip':
+    adaptive = parameters['spectral_extraction']['mode'] in ADAPTIVE_MODES
+    if adaptive:
+        group.attrs['band_order'] = 'GU,GV,GI'
+        group.attrs['source_flux_reference'] = 'total source, nominal center response, finite dispersion window'
+        group.attrs['noise_area_definition'] = 'spatial strip row count before extraction weighting'
+    if adaptive or parameters['spectral_extraction']['mode'] == 'mge_strip':
         group.attrs['profile_height_sum_definition'] = (
             'sum of absolute all-x probabilities in the declared y-strip bins; '
             'equals modeled source_fraction within numerical tolerance; not an instrument aperture calibration')
@@ -39,9 +44,13 @@ def write_spectral_extraction(handle, rows, parameters, profile_provenance):
         'explicit source_fraction and spatial_pixels are supplied achromatic assumptions; '
         'they do not certify aperture/PSF geometry or line-versus-continuum morphology')
     for name in ('source_fraction', 'spatial_pixels', 'profile_height_sum'):
-        values = np.array([np.nan if row is None else row[name] for row in rows], dtype=float)
+        if adaptive:
+            values = np.array([[np.nan if row is None else row[band][name]
+                                for band in ('GU', 'GV', 'GI')] for row in rows], dtype=float).reshape(-1, 3)
+        else:
+            values = np.array([np.nan if row is None else row[name] for row in rows], dtype=float)
         dataset = group.create_dataset(name, data=values)
-        dataset.attrs['axis_order'] = 'source'
+        dataset.attrs['axis_order'] = 'source,band' if adaptive else 'source'
         dataset.attrs['unit'] = 'pixel' if name == 'spatial_pixels' else '1'
     valid = group.create_dataset('valid', data=np.array([row is not None for row in rows], dtype=bool))
     valid.attrs['axis_order'] = 'source'
@@ -81,7 +90,8 @@ def write_response_products(group, response_flux_ujy, source_rate_e_s_cm2,
     redistribution or WCE. The derived model uses exactly the noisy spectrum's
     nominal center-response calibration, which is not an inverse of the LSF.
     """
-    from cess.constants import h
+    from cess.constants import planck
+    h = planck(parameters.get('constants_standard', 'legacy'))
     wave = np.asarray(group['wave'][:], dtype=float)
     from cess.spectra.integration import bin_edges
     width = np.diff(bin_edges(wave))
@@ -109,9 +119,12 @@ def write_response_products(group, response_flux_ujy, source_rate_e_s_cm2,
     sky.attrs['axis_order'] = 'source'
     sky.attrs['reference_rate_e_s_pixel'] = float(sky_reference)
     sky.attrs['reference_definition'] = (
-        'native sky/response-knot integration including background_scale, before legacy position scaling')
+        'native sky/response-knot integration including background_scale, before position scaling')
     sky.attrs['position_scaling_definition'] = (
-        '1 for fixed_template; 10**(0.4*(background_v_mag-match_bkg_mag(RA,Dec))) for explicit legacy_radec')
+        '1 for fixed_template; 10**(0.4*(background_v_mag-match_bkg_mag(RA,Dec))) for legacy_radec or ecliptic_zodiacal')
+    if parameters.get('background_mode') == 'ecliptic_zodiacal':
+        sky.attrs['solar_elongation_deg'] = parameters['background_solar_elongation_deg']
+        sky.attrs['latitude'] = 'absolute J2000 ecliptic latitude, obliquity 23.4392911 deg'
     sky.attrs['sky_duplicate_knots'] = 'ordered left/right limits; no averaging or source mutation'
     area_time = np.pi * parameters['radi'] ** 2 * parameters['expt'] * parameters['expnum']
     denominator = area_time * width * response
@@ -120,7 +133,8 @@ def write_response_products(group, response_flux_ujy, source_rate_e_s_cm2,
         counts = np.asarray(group[counts_name][:], dtype=float)
         model = np.full_like(counts, np.nan)
         np.divide(counts * h * wave / 1.e-29, denominator, out=model,
-                  where=np.isfinite(counts) & np.isfinite(denominator) & (denominator > 0))
+                  where=np.isfinite(counts) & np.isfinite(denominator) & (denominator > 0) &
+                        (response >= parameters.get('min_calibration_throughput', 0.)))
         dataset = group.create_dataset('flux_ujy_model' + extra + suffix, data=model)
         dataset.attrs['unit'] = 'uJy'
         dataset.attrs['axis_order'] = 'source,pixel'
@@ -163,8 +177,16 @@ def empty_photometry_result(reason='invalid_source', flag=32):
 def write_photometry_results(parent, name, bands, parameters):
     """Save model/observed flux, errors and availability for each input ID."""
     group = parent.create_group(name)
-    group.attrs['aperture_radius_re'] = parameters.get('photometry_aperture_radius_re', 15.)
-    group.attrs['aperture_model'] = 'legacy geometric pi*(radius_re*Re_pixel)^2; not independently validated'
+    if parameters.get('photometry_aperture_model') == 'kron_elliptical':
+        group.attrs['aperture_model'] = 'kron_elliptical'
+        group.attrs['kron_factor'] = parameters['photometry_kron_factor']
+        group.attrs['psf_factor'] = parameters['photometry_psf_factor']
+        group.attrs['psf_ree80_arcsec_json'] = json.dumps(parameters['photometry_psf_ree80_arcsec'], sort_keys=True)
+    else:
+        group.attrs['aperture_radius_re'] = parameters.get('photometry_aperture_radius_re', 15.)
+        group.attrs['aperture_model'] = 'legacy geometric pi*(radius_re*Re_pixel)^2; not independently validated'
+    if name == 'zero_order' and 'zero_order_sky_mode' in parameters:
+        group.attrs['sky_mode'] = parameters['zero_order_sky_mode']
     group.attrs['flux_definition'] = 'total-source flux calibrated by the aperture light fraction'
     group.attrs['systematic_error_model'] = 'reported calibration uncertainty; not independently drawn per source'
     group.attrs['flag_meanings'] = (
@@ -284,17 +306,20 @@ def write_line_measurements(parent, emulator, noisy_lines, intrinsic_lines,
         raise ValueError('Line lists must have the same source count')
     count = len(noisy_lines)
     band = parent.name.strip('/').split('/')[-1]
-    design = parameters['line_measurement']
-    width = design['line_width_pixels'][band]
-    side = design['sideband_width_pixels']
-    gap = design['sideband_gap_pixels']
+    matched = parameters.get('line_detection_model') == 'matched_filter_snr'
+    design = parameters['line_detection' if matched else 'line_measurement']
+    if not matched:
+        width = design['line_width_pixels'][band]
+        side = design['sideband_width_pixels']
+        gap = design['sideband_gap_pixels']
     wave = np.asarray(source['wave'][:], dtype=float)
     initial, _ = window_indices(parameters, band, wave)
     required = ('flux_ujy_with_noise' + suffix, 'ferr' + suffix)
     missing_spectra = any(name not in source for name in required)
     covariance_name = 'covariance_lag1' + suffix
     covariance_known = (covariance_name in source and
-                        source[covariance_name].attrs.get('covariance_model') == COVARIANCE_MODEL)
+                        source[covariance_name].attrs.get('covariance_model') in
+                        (COVARIANCE_MODEL, NATIVE_COVARIANCE_MODEL))
     data = error = covariance = model = masks = None
     if not missing_spectra:
         data, error = [np.asarray(source[name][:], dtype=float) for name in required]
@@ -331,7 +356,8 @@ def write_line_measurements(parent, emulator, noisy_lines, intrinsic_lines,
         'sum residual_fnu_uJy*1e-29*c_Angstrom_s*pixel_width/nominal_lambda_center**2; '
         'affine f_lambda continuum from two sidebands; nominal center-response calibrated '
         'window energy-flux proxy, not total incident atomic-line flux')
-    target.attrs['covariance_model'] = COVARIANCE_MODEL if covariance_known else 'unknown; metrics unavailable'
+    target.attrs['covariance_model'] = (source[covariance_name].attrs['covariance_model']
+                                         if covariance_known else 'unknown; metrics unavailable')
     target.attrs['uncertainty_definition'] = (
         'fixed-window linear estimator w^T C w; includes sideband-fit uncertainty and '
         'lag-one cross terms; conditional on supplied noise model; no selection/centering uncertainty')
@@ -356,21 +382,40 @@ def write_line_measurements(parent, emulator, noisy_lines, intrinsic_lines,
         '32 covariance_not_positive_definite;64 continuum_fit_failed;'
         '128 invalid_integral_variance;256 missing_spectra;512 unknown_covariance;'
         '1024 other_peak_in_window_advisory')
+    if matched:
+        from cess.lines.matched_filter import measure_matched_filter_at
+        if missing_spectra or not covariance_known or model is None:
+            raise ValueError('Matched-filter measurements require calibrated data, model and covariance')
+        widths = source['line_fwhm_aa'][:]
+        target.attrs.update(
+            algorithm='cess-matched-filter-v1',
+            flux_definition='Gaussian integral on calibrated f_lambda with local affine or global Chebyshev continuum',
+            uncertainty_definition='a^T C a including fitted continuum, conditional on clipping and centroid',
+            truth_definition='matched-filter peaks in flux_ujy_model for this variant using its ferr',
+            selection_definition='positive peaks above configured matched-filter SNR thresholds',
+            valid_definition='usable line core, fitted continuum and finite positive propagated variance')
     for kind, lists in (('candidates', noisy_lines), ('truth', intrinsic_lines)):
         rows = []
         for source_row, peaks in enumerate(lists):
             centers, indices, peak_ids = emulator._emission_peaks(peaks)
             full_indices = indices + initial
             for peak_wave, center, peak_id in zip(centers, full_indices, peak_ids):
-                start = int(center) - width // 2
-                stop = start + width
-                bounds = dict(line_start=start, line_stop=stop,
-                    left_start=start-gap-side, left_stop=start-gap,
-                    right_start=stop+gap, right_stop=stop+gap+side, nline=width, nside=2*side)
+                if not matched:
+                    start = int(center) - width // 2
+                    stop = start + width
+                    bounds = dict(line_start=start, line_stop=stop,
+                        left_start=start-gap-side, left_stop=start-gap,
+                        right_start=stop+gap, right_stop=stop+gap+side, nline=width, nside=2*side)
                 if missing_spectra or not covariance_known:
                     result = dict(bounds, valid=False,
                         flag=256 if missing_spectra else 512,
                         reason='missing_spectra' if missing_spectra else 'unknown_covariance')
+                elif matched:
+                    result = measure_matched_filter_at(
+                        wave, data[source_row], error[source_row], peak_wave, widths[source_row],
+                        covariance_lag1=covariance[source_row], mask=masks[source_row],
+                        model_ujy=model[source_row])
+                    bounds = result
                 else:
                     result = measure_line_window(wave, data[source_row], error[source_row],
                         int(center), width, side, sideband_gap_pixels=gap,
@@ -430,7 +475,7 @@ def _spectral_provenance(parameters):
                 'template_broader_above_observed_Angstrom': crossing,
                 'overbroad_band_interval_Angstrom': [max(low, crossing), high] if crossing < high else None,
                 'preserve_definition': 'no additional instrumental broadening where input is broader; narrower target not attained'}
-    return {
+    result = {
         'spectral_convolution_algorithm': 'cess-photon-bin-gauss-v1',
         'spectral_quantity': (
             'photon-equivalent bin fnu; Q=integral fnu(lambda)/lambda '
@@ -471,7 +516,7 @@ def _spectral_provenance(parameters):
         'spectral_sky_integration': (
             'native sky and throughput knots integrated across the positive response '
             'support; reference includes background_scale; fixed_template ignores RA/Dec; '
-            'explicit legacy_radec applies its deprecated position scale'),
+            'legacy_radec or ecliptic_zodiacal scales by relative V brightness'),
         'sky_duplicate_knots': 'ordered left/right limits; no averaging or source mutation',
         'spectral_convolution_validation': (
             'synthetic photon-conservation/phase/edge validation only; '
@@ -508,6 +553,19 @@ def _spectral_provenance(parameters):
             'throughput retained only for flux calibration; morphology redistributes '
             'response-weighted expected electron bins'),
     }
+
+    if not parameters.get('simulate_zero_order_1d_spectra', True):
+        result['spectral_zero_order_legacy_definition'] = (
+            'dispersed zero-order proxies disabled, integrated zero_order photometry in standard mode')
+    if parameters.get('constants_standard') == 'codata2018':
+        result['spectral_constants_standard'] = 'codata2018'
+    if parameters.get('spectral_extraction', {}).get('mode') in ADAPTIVE_MODES:
+        result.update(
+            spectral_flux_calibration='total-source estimate with nominal output-center response and finite dispersion kernel',
+            spectral_aperture_definition='band-specific absolute spatial probabilities, adaptive odd strip, empirical n clipped to [0.5,8]',
+            spectral_detector_support='finite model counts retained below min_calibration_throughput, flux and errors masked')
+    return result
+
 
 def _record_spectral_geometry(handle):
     """Persist the exact center-derived integration geometry for spectral groups."""
@@ -582,6 +640,8 @@ def record_runner_provenance(handle, parameters, switches, source=None, seed=Non
         'peak indexes retain the original window offset; internal nonfinite gaps reject the window'
         if parameters.get('spectral_window', {}).get('mode') == 'bandpass' else
         'explicit index window must be finite throughout')
+    if parameters.get('line_detection_model') == 'matched_filter_snr':
+        handle.attrs['analysis_nonfinite_edge_policy'] = 'skip invalid pixels and retain window-relative peak indices'
     handle.attrs['switches_json'] = json.dumps(switches, sort_keys=True)
     for name, value in switches.items():
         handle.attrs[name] = bool(value)
@@ -600,17 +660,17 @@ def record_runner_provenance(handle, parameters, switches, source=None, seed=Non
     from cess import __version__
     handle.attrs['software_version'] = __version__
     handle.attrs['code_sha256_json'] = json.dumps(code_sha256(), sort_keys=True)
-    resources = {}
-    for name, value in parameters.items():
-        if (name.endswith(('_path', '_pkl')) and isinstance(value, (str, os.PathLike))
-                and Path(value).is_file()):
-            resources[name] = {'path': str(Path(value).resolve()), 'sha256': file_identity(value)}
+    from cess.provenance import resource_identities
+    resources = resource_identities(parameters, file_identity)
     handle.attrs['resource_sha256_json'] = json.dumps(resources, sort_keys=True)
     if source is None:
         handle.attrs['pipeline_stage'] = 'simulation'
         handle.attrs['noise_model'] = 'poisson+independent_gaussian_read_noise; no saturation'
         handle.attrs['wce_model'] = ('linear pixel-grid resampling; ferr**2 diagonal plus '
                                      'covariance_lag1 for within-spectrum noise; cross-variant covariance not stored')
+        if parameters.get('wce_model', {}).get('mode') == 'wavelength_shift':
+            handle.attrs['wce_model'] = json.dumps(parameters['wce_model'], sort_keys=True)
+            handle.attrs['wce_definition'] = 'linear electron deposition before independent Poisson and read noise'
         handle.attrs['wce_applied'] = bool(switches['apply_wavelength_calibration_error'])
         handle.attrs['morphology_pa_lookup'] = (
             'original signed PA retained in parameters_desi; unsigned 0..90 deg '
@@ -619,7 +679,11 @@ def record_runner_provenance(handle, parameters, switches, source=None, seed=Non
             'custom signed/full-angle library lookup retains original nearest convention')
         if 'profile_library_provenance_json' in handle.attrs:
             recorded = json.loads(handle.attrs['profile_library_provenance_json'])
-            if parameters['spectral_extraction']['mode'] == 'mge_strip':
+            if parameters['spectral_extraction']['mode'] in ADAPTIVE_MODES:
+                handle.attrs['morphology_pa_lookup'] = 'continuous major-axis PA, degrees from detector x'
+                if recorded['resources']['source_basis'] != resources['sersic_mge_1d_v11']:
+                    raise ValueError('MGE basis changed before publication')
+            elif parameters['spectral_extraction']['mode'] == 'mge_strip':
                 from cess.morphology.runtime import verify_mge_source_binding
                 verify_mge_source_binding(parameters, recorded)
                 identity = recorded['resources']['source_basis']
@@ -651,7 +715,9 @@ def record_runner_provenance(handle, parameters, switches, source=None, seed=Non
             for name in ('source_fraction', 'spatial_pixels', 'profile_height_sum', 'valid'):
                 data = source_group[name]
                 values = data[:]
-                if values.shape != (len(handle['ID']),):
+                adaptive = source_group.attrs.get('band_order') == 'GU,GV,GI'
+                shape = (len(handle['ID']), 3) if adaptive and name != 'valid' else (len(handle['ID']),)
+                if values.shape != shape:
                     raise ValueError('Parent extraction metadata is not aligned with selected ID')
                 copied = target_group.create_dataset(name, data=values)
                 for attribute, value in data.attrs.items():

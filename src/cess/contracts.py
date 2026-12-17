@@ -33,3 +33,12 @@ OPTION_DEFAULTS = {'apply_morphology_effect': False,
                    'apply_wavelength_calibration_error': False,
                    'apply_photometric': False, 'apply_el_detect': False}
 
+
+FORCED_LINE_DTYPE = np.dtype([
+    ('source_row', '<i8'), ('line_name', 'S16'), ('rest_wave', '<f8'),
+    ('obs_wave', '<f8'), ('fwhm_eff_aa', '<f8'), ('flux', '<f8'),
+    ('flux_error', '<f8'), ('snr', '<f8'), ('model_flux', '<f8'),
+    ('model_snr', '<f8'), ('continuum_flam', '<f8'), ('ew_rest_aa', '<f8'),
+    ('model_ew_rest_aa', '<f8'), ('valid', '?'), ('flag', '<u4')])
+
+NATIVE_COVARIANCE_MODEL = 'independent-native-detector-bins-v1'

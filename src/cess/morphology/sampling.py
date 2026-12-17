@@ -196,7 +196,7 @@ class MorphologySampler:
 
         return n, round(re) # in pix
 
-    def get_2d_param(self, mag, magmin, magmax, deltamag, nmax, mstar, z):
+    def get_2d_param(self, mag, magmin, magmax, deltamag, nmax, mstar, z, rng=None, row=None):
         """
         Get all 2d parameters, set a lower limit of ar for the large Re to avoid the extremely edge-on galaxies.
 
@@ -216,6 +216,21 @@ class MorphologySampler:
             ar - axis ratio (b/a) - [float]
         """
 
+        if self._config.get('morphology_sampling_model') == 'vdw14_physical':
+            from .physical import catalog_log_sfr, sample_physical_morphology
+            fields = {} if row is None else dict(row)
+            sfr = fields.get('sfr', fields.get('SFR'))
+            log_sfr = catalog_log_sfr(fields)
+            if np.isnan(log_sfr):
+                log_sfr = None
+            else:
+                sfr = None
+            return sample_physical_morphology(
+                mstar, z, rng=rng, sfr=sfr, log_sfr=log_sfr, catalog_row=fields,
+                color_gr=fields.get('MAG_G', np.nan)-fields.get('MAG_R', np.nan),
+                color_rz=fields.get('MAG_R', np.nan)-mag,
+                arcsecperpix=self._config['arcsecperpix'], **self._config['cosmology'],
+                use_catalog_morphology=self._config['use_catalog_morphology'])
         n, re = self.get_n_re_from_zm(mag, magmin, magmax, deltamag, nmax, mstar, z)
         pa = self.get_pa()
         ar = self.get_ar()

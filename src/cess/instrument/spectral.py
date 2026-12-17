@@ -69,6 +69,7 @@ def _lsf_model(config):
 def _sampling_model(config):
     model = _model(config, "spectral_sampling", "legacy", {
         "legacy": {"mode"},
+        "constant_dispersion": {"mode"},
         "resolution_elements": {"mode", "pixels_per_resolution_element"},
     })
     if model["mode"] == "resolution_elements":
@@ -118,9 +119,13 @@ def output_pixel_count(config, band, fwhm_arcsec=None):
     """
     prefix = _prefix(band)
     model = _sampling_model(config)
-    if model["mode"] == "resolution_elements":
+    if model["mode"] != "legacy":
         minimum, maximum = _bounds(config, prefix)
-        step = target_fwhm(config, prefix) / model["pixels_per_resolution_element"]
+        if model["mode"] == "constant_dispersion":
+            key = prefix + "_dispersion_aa_per_pix"
+            step = _positive(_required(config, key), key)
+        else:
+            step = target_fwhm(config, prefix) / model["pixels_per_resolution_element"]
         if not math.isfinite(step) or step <= 0:
             raise ValueError("Spectral sampling step must be finite and positive.")
         unrounded = (maximum - minimum) / step
@@ -221,7 +226,7 @@ def normalise_spectral_configuration(config):
         config[band + "_dlambda"] = target_fwhm(config, band)
         # Validate the new finite grid even when its analysis window happens to
         # use old explicit indexes. Legacy grids retain the historical lazy check.
-        if config["spectral_sampling"]["mode"] == "resolution_elements":
+        if config["spectral_sampling"]["mode"] != "legacy":
             output_pixel_count(config, band)
         if config["spectral_window"]["mode"] == "bandpass":
             config[band + "_init_idx"], config[band + "_end_idx"] = window_indices(

@@ -275,7 +275,9 @@ def _reference_row(h, row, band):
     first['flux_ujy_definition'] = str(spec['flux_ujy'].attrs.get('definition', ''))
     cat = h.get('catalog', h)
     extraction = cat.get('spectral_extraction', {})
-    aperture = {k: float(extraction[k][row]) for k in ('spatial_pixels', 'source_fraction')
+    from cess.io.products import extraction_index
+    index = extraction_index(extraction, row, band) if extraction else row
+    aperture = {k: float(extraction[k][index]) for k in ('spatial_pixels', 'source_fraction')
                 if k in extraction}
     grism = cat.get('parameters_grism', h.get('parameters_grism'))
     keys = (band.lower() + '_snr_mean', band.lower() + '_wave_off')

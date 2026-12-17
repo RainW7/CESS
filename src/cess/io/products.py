@@ -22,7 +22,7 @@ SCHEMA_VERSION = '3.0'
 LAYOUT_VERSION = 'cess.structured-product.v1'
 ROOT_GROUPS = ('catalog', 'spectra', 'photometry', 'zero_order', 'lines', 'provenance')
 BANDS = ('GU', 'GV', 'GI')
-CATALOG_KEYS = ('ID', 'input_row_indices', 'parent_row_indices', 'data_mask', 'input_quality_flags',
+CATALOG_KEYS = ('ID', 'spectral_redshift', 'input_row_indices', 'parent_row_indices', 'data_mask', 'input_quality_flags',
                 'parameters_desi', 'parameters_grism', 'parameters_phot',
                 'zero_order_phot', 'parameters_elg', 'spectral_extraction', 'mge_morphology')
 _OLD_SCHEMAS = ('', 'legacy', '2.0', '2.1', '2.2', '2.3', '2.4', '2.5', 'extracted-mock-spectra-1.1')
@@ -41,7 +41,7 @@ def _sha256(path):
 
 
 def _line_name(name):
-    return name.startswith(('intri_el_', 'detect_el_', 'el_diagnostics', 'line_measurements'))
+    return name.startswith(('intri_el_', 'detect_el_', 'el_diagnostics', 'line_measurements', 'forced_lines'))
 
 
 def _copy_attrs(source, target):
@@ -123,7 +123,7 @@ def _plan(handle, unknown):
             if not targets:
                 targets.add('lines' if kind == 'emission_line_postprocess' else 'spectra')
             bands.append((key, targets))
-        elif key[:3] in ('gv_', 'gi_') and _line_name(key[3:]):
+        elif key[:3] in ('gu_', 'gv_', 'gi_') and _line_name(key[3:]):
             moves.append((key, 'lines/' + key[:2].upper() + '/' + key[3:]))
         elif unknown == 'error':
             raise ValueError('Unknown root item: /' + key)
@@ -171,7 +171,7 @@ def _destination(original, kind):
             return key
         if key in BANDS:
             raise ValueError('Band mapping must name its child: ' + original)
-        if key[:3] in ('gv_', 'gi_') and _line_name(key[3:]):
+        if key[:3] in ('gu_', 'gv_', 'gi_') and _line_name(key[3:]):
             return 'lines/' + key[:2].upper() + '/' + key[3:]
         return 'provenance/extensions/root/' + key
     if len(parts) == 2 and parts[0] in BANDS:
@@ -264,6 +264,11 @@ def validate_structure(handle):
     paired = any('spectra/' + band + '/flux_ujy_with_noise_wce' in handle for band in BANDS)
     if el != (kind == 'emission_line_postprocess') or (kind == 'simulation' and paired != (mode == 'paired-wce')):
         raise ValueError('Stored product data disagrees with kind/mode')
+    if mode == 'standard' and 'config_json' in provenance.attrs:
+        config = json.loads(_text(provenance.attrs['config_json']))
+        if not config.get('simulate_zero_order_1d_spectra', True):
+            if any(key.endswith('_0th') for group in handle['spectra'].values() for key in group):
+                raise ValueError('Unexpected dispersed zero-order proxy in structured product')
     if kind == 'emission_line_postprocess' and len(handle['spectra']):
         raise ValueError('EL-only layout must not claim a spectral product')
     for name in ROOT_GROUPS:
@@ -478,6 +483,15 @@ class _Namespace(Mapping):
         return visit(self, '')
 
 
+def extraction_index(group, row, band):
+    """Translate an extraction row to either achromatic or source-by-band storage."""
+    if 'band_order' not in group.attrs:
+        return row
+    if _text(group.attrs['band_order']) != ','.join(BANDS):
+        raise ValueError('Unknown spectral_extraction band order')
+    return row, BANDS.index(band)
+
+
 class ProductView:
     """Unified read access; close through open_product's context manager."""
     def __init__(self, handle):
@@ -508,6 +522,12 @@ class ProductView:
     def band(self, band):
         return self.handle['spectra/' + band] if self.structured else self.handle[band]
 
+    def extraction(self, band, index):
+        """Read one band's aperture geometry in either simulation layout."""
+        group = self.catalog['spectral_extraction']
+        key = extraction_index(group, index, band)
+        return {field: group[field][index if field == 'valid' else key] for field in group}
+
     def line_group(self, band):
         if self.structured:
             return self.handle['lines/' + band]
@@ -530,7 +550,7 @@ class ProductView:
             raise IndexError('Source row must lie in [0,N)')
         row = {key: self.catalog[key][index] for key in
                ('ID', 'input_row_indices', 'parent_row_indices', 'data_mask',
-                'input_quality_flags') if key in self.catalog}
+                'input_quality_flags', 'spectral_redshift') if key in self.catalog}
         row['spectra'] = {}
         for band in bands:
             try:
@@ -538,7 +558,7 @@ class ProductView:
             except KeyError:
                 continue
             row['spectra'][band] = {'wave': group['wave'][:]} if 'wave' in group else {}
-            for key in fields:
+            for key in (*fields, 'band_valid_mask', 'line_fwhm_aa'):
                 if key in group:
                     row['spectra'][band][key] = group[key][index]
         return row
@@ -569,7 +589,7 @@ class ProductView:
                 entries[original] = value
         # EL-only historically exposed these sparse leaves at the root too.
         if self._layout['product_kind'] == 'emission_line_postprocess':
-            for band in ('GV', 'GI'):
+            for band in BANDS:
                 if band in entries:
                     for name in entries[band]:
                         if name.startswith(('intri_el_', 'detect_el_')):

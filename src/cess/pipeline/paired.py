@@ -22,11 +22,11 @@ from cess.pipeline.support import (throughput_interpolator, throughput_arrays,
     combine_band_masks,
     pad_spectral_rows, output_destination, atomic_hdf5, write_vlen_rows,
     write_el_details, record_runner_provenance, normalise_options, cached_table,
-    configure_morphology, SourceSelection, simulation_filename,
+    configure_morphology, simulation_filename,
     measure_runner_band, empty_photometry_result,
     write_photometry_results)
 
-from cess.pipeline.common import (prepare_resources, prepare_input, prepare_source_profile,
+from cess.pipeline.common import (prepare_resources, prepare_input, prepare_source_profile, simulate_column_noise,
     measure_source_bands, photometry_columns, write_legacy_el_products,
     write_common_products, write_base_spectra, PHOTOMETRIC_BANDS)
 
@@ -86,7 +86,8 @@ def task(input_path, hdf5filename, output_dir=None, config=None, options=None,
     settings = configure(config, options)
     operations = {name: globals()[name] for name in _OPERATION_NAMES if name in globals()}
     operations.update(legacy_rng=legacy_rng, configure_morphology=configure_morphology)
-    context = SimulationContext(settings, _OPTIONS, operations, morphology)
+    sampler = None if settings.get('morphology_sampling_model') == 'vdw14_physical' else morphology
+    context = SimulationContext(settings, _OPTIONS, operations, sampler)
     return simulate_file(input_path, hdf5filename, output_dir=output_dir, seed=seed,
                          source_start=source_start, source_stop=source_stop, context=context,
                          output_layout='legacy')
@@ -126,25 +127,22 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
     emulator = emulator(SED_file_path=str(input_path), file_name=hdf5filename, config=settings)
 
     with emulator.read_hdf5() as input_handle:
-        f = SourceSelection(input_handle, source_start, source_stop)
+        from cess.io.catalog_adapter import select_catalog
+        f = select_catalog(input_handle, settings, source_start, source_stop)
         source_rows = f.source_rows
         destination = output_destination(
             context.config['output_path'] if output_dir is None else output_dir,
             simulation_filename(hdf5filename, f))
         # get the name of the best fit spectrum
         prepared = prepare_input(emulator, f, settings, resources, context.operations)
-        spec_name = prepared['spec_name']
+        ids = f['ID'][:]
+        spectra = prepared['spectra']
         mask, mask_nan = prepared['mask'], prepared['mask_nan']
         band_data = prepared['bands']
         guwave, gvwave, giwave = [band_data[band]['wave'] for band in ('GU', 'GV', 'GI')]
         gv_initial, gv_end = window_indices(context.config, 'GV', gvwave)
         gi_initial, gi_end = window_indices(context.config, 'GI', giwave)
         gu_ujy, gv_ujy, gi_ujy = [band_data[band]['incident'] for band in ('GU', 'GV', 'GI')]
-        gu_fnu, gv_fnu, gi_fnu = [band_data[band]['fnu'] for band in ('GU', 'GV', 'GI')]
-        gu_source_rates, gv_source_rates, gi_source_rates = [band_data[band]['source_rates'] for band in ('GU', 'GV', 'GI')]
-        gutp, gvtp, gitp = [band_data[band]['response']['first'] for band in ('GU', 'GV', 'GI')]
-        gu_bkg_fnu, gv_bkg_fnu, gi_bkg_fnu = [band_data[band]['background_fnu'] for band in ('GU', 'GV', 'GI')]
-        sky_reference, sky_rates = prepared['sky_reference'], prepared['sky_rates']
         parameters = prepared['parameters']
         raall, decall = parameters['RA'], parameters['DEC']
         m_starall, zall = parameters['log(M*)[0,1]_{MAL}'], parameters['z_{MAL}']
@@ -193,7 +191,7 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
         extraction_rows = []
 
         # loop over all the sources in one hdf5 file
-        for i in (range(len(f['ID'][:]))):
+        for i in (range(len(ids))):
             # get parameters from hdf5 file, total parameter names and the way to find the idx see the end of this file
             ra = raall[i]
             dec = decall[i]
@@ -202,7 +200,7 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
             magz = magzall[i]
 
             def row_rng(component):
-                return source_rng(seed, input_identity, f['ID'][i],
+                return source_rng(seed, input_identity, ids[i],
                                   int(source_rows[i]), component)
 
             row_covariances = {band: {suffix: np.full(len(wave) - 1, np.nan)
@@ -216,21 +214,26 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
                     emulator, morphology, settings, resources, prepared, i, row_rng,
                     context.options['apply_morphology_effect'], context.operations)
 
-                phot_wave = f['best_fit']['wavelength_rest'][:] * 1.e4 * (1. + f['best_fit']['z'][i])
-                phot_flux = f['best_fit'][spec_name][i] * 1.e-29
+                phot_wave, phot_flux = spectra.photometry(i)
                 if context.options['apply_photometric']:
                     row_photometry = measure_source_bands(emulator, ra, dec, phot_wave, phot_flux,
                         resources['photometric_tables'], bkg, settings, settings['photometry_exposures'],
-                        re, row_rng, 'photometry_', context.operations)
+                        re, row_rng, 'photometry_', context.operations, n=n, axis_ratio=ar)
                     (mag_nuv, mag_u, mag_g, mag_r, mag_i, mag_z, mag_y,
                      magerr_nuv, magerr_u, magerr_g, magerr_r, magerr_i, magerr_z, magerr_y,
                      snr_nuv, snr_u, snr_g, snr_r, snr_i, snr_z, snr_y) = photometry_columns(
                         row_photometry, PHOTOMETRIC_BANDS)
 
                 # get simulated observed spectrum with noise added, including morphology effect and wavelength calibration error or not
-                gu_flux_wce_single, gu_elec_per_column_single, gu_elec_per_column_wce_single, gu_fnu_with_noise_single, gu_fnu_with_noise_wce_single, gu_fnu_error_single, gu_efnu_wce_single, gu_rms_in_e_single, gu_snr_single, gu_snr_wce_single, gu_snr_mean_single, gu_wave_off_single, gu_spec_mask_single, gu_snr_mask_single, gu_covariance_single, gu_covariance_wce_single = emulator.add_noise_zouhu(ra,dec,guwave,gu_fnu[i],guwave,gu_bkg_fnu,gutp,height,width,'GU',context.options['apply_morphology_effect'],context.options['apply_wavelength_calibration_error'], rng=row_rng('noise_GU'), source_rate_e_s_cm2=gu_source_rates['first'][i], sky_rate_e_s_pixel=sky_rates['GU']['first'][i], return_covariance=True, source_fraction=row_extraction['source_fraction'], extraction_n_pixels=row_extraction['spatial_pixels'], **morphology_noise_options)
-                gv_flux_wce_single, gv_elec_per_column_single, gv_elec_per_column_wce_single, gv_fnu_with_noise_single, gv_fnu_with_noise_wce_single, gv_fnu_error_single, gv_efnu_wce_single, gv_rms_in_e_single, gv_snr_single, gv_snr_wce_single, gv_snr_mean_single, gv_wave_off_single, gv_spec_mask_single, gv_snr_mask_single, gv_covariance_single, gv_covariance_wce_single = emulator.add_noise_zouhu(ra,dec,gvwave,gv_fnu[i],gvwave,gv_bkg_fnu,gvtp,height,width,'GV',context.options['apply_morphology_effect'],context.options['apply_wavelength_calibration_error'], rng=row_rng('noise_GV'), source_rate_e_s_cm2=gv_source_rates['first'][i], sky_rate_e_s_pixel=sky_rates['GV']['first'][i], return_covariance=True, source_fraction=row_extraction['source_fraction'], extraction_n_pixels=row_extraction['spatial_pixels'], **morphology_noise_options)
-                gi_flux_wce_single, gi_elec_per_column_single, gi_elec_per_column_wce_single, gi_fnu_with_noise_single, gi_fnu_with_noise_wce_single, gi_fnu_error_single, gi_efnu_wce_single, gi_rms_in_e_single, gi_snr_single, gi_snr_wce_single, gi_snr_mean_single, gi_wave_off_single, gi_spec_mask_single, gi_snr_mask_single, gi_covariance_single, gi_covariance_wce_single = emulator.add_noise_zouhu(ra,dec,giwave,gi_fnu[i],giwave,gi_bkg_fnu,gitp,height,width,'GI',context.options['apply_morphology_effect'],context.options['apply_wavelength_calibration_error'], rng=row_rng('noise_GI'), source_rate_e_s_cm2=gi_source_rates['first'][i], sky_rate_e_s_pixel=sky_rates['GI']['first'][i], return_covariance=True, source_fraction=row_extraction['source_fraction'], extraction_n_pixels=row_extraction['spatial_pixels'], **morphology_noise_options)
+                gu_flux_wce_single, gu_elec_per_column_single, gu_elec_per_column_wce_single, gu_fnu_with_noise_single, gu_fnu_with_noise_wce_single, gu_fnu_error_single, gu_efnu_wce_single, gu_rms_in_e_single, gu_snr_single, gu_snr_wce_single, gu_snr_mean_single, gu_wave_off_single, gu_spec_mask_single, gu_snr_mask_single, gu_covariance_single, gu_covariance_wce_single = simulate_column_noise(
+                    emulator.add_noise_zouhu, 'GU', 'first', i, ra, dec, prepared, context.options,
+                    morphology_noise_options, height, width, row_extraction, row_rng('noise_GU'))
+                gv_flux_wce_single, gv_elec_per_column_single, gv_elec_per_column_wce_single, gv_fnu_with_noise_single, gv_fnu_with_noise_wce_single, gv_fnu_error_single, gv_efnu_wce_single, gv_rms_in_e_single, gv_snr_single, gv_snr_wce_single, gv_snr_mean_single, gv_wave_off_single, gv_spec_mask_single, gv_snr_mask_single, gv_covariance_single, gv_covariance_wce_single = simulate_column_noise(
+                    emulator.add_noise_zouhu, 'GV', 'first', i, ra, dec, prepared, context.options,
+                    morphology_noise_options, height, width, row_extraction, row_rng('noise_GV'))
+                gi_flux_wce_single, gi_elec_per_column_single, gi_elec_per_column_wce_single, gi_fnu_with_noise_single, gi_fnu_with_noise_wce_single, gi_fnu_error_single, gi_efnu_wce_single, gi_rms_in_e_single, gi_snr_single, gi_snr_wce_single, gi_snr_mean_single, gi_wave_off_single, gi_spec_mask_single, gi_snr_mask_single, gi_covariance_single, gi_covariance_wce_single = simulate_column_noise(
+                    emulator.add_noise_zouhu, 'GI', 'first', i, ra, dec, prepared, context.options,
+                    morphology_noise_options, height, width, row_extraction, row_rng('noise_GI'))
 
                 row_covariances['GU'][''] = gu_covariance_single * 1.e58
                 row_covariances['GU']['_wce'] = gu_covariance_wce_single * 1.e58
@@ -339,46 +342,50 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
                 photometry_results[band].append(row_photometry[band])
 
         # array the results and reshape them to be stored in the hdf5 file and parameters table
-        data_mask = np.zeros(f['ID'][:].shape, dtype=int)
+        data_mask = np.zeros(ids.shape, dtype=int)
         data_mask[mask] = 1
         data_mask[mask_nan] = 2
 
-        ntotal = np.array(ntotal).reshape((len(f['ID'][:]),1))
-        retotal = np.array(retotal).reshape((len(f['ID'][:]),1))
-        patotal = np.array(patotal).reshape((len(f['ID'][:]),1))
-        artotal = np.array(artotal).reshape((len(f['ID'][:]),1))
+        ntotal = np.array(ntotal).reshape((len(ids),1))
+        retotal = np.array(retotal).reshape((len(ids),1))
+        patotal = np.array(patotal).reshape((len(ids),1))
+        artotal = np.array(artotal).reshape((len(ids),1))
         
-        data_dict, grism_stats = spectral_results.spectra(len(f['ID']))
+        data_dict, grism_stats = spectral_results.spectra(len(ids))
 
-        padded_data_dict = pad_results(data_dict, len(f['ID']),
+        padded_data_dict = pad_results(data_dict, len(ids),
             {'gu': guwave, 'gv': gvwave, 'gi': giwave}, pad_spectral_rows)
 
-        grism_offsets = spectral_results.offsets(len(f['ID']))
+        grism_offsets = spectral_results.offsets(len(ids))
 
         if context.options['apply_photometric'] == True:
-            mag_nuv_total = np.array(mag_nuv_total).reshape((len(f['ID'][:]),1))
-            mag_u_total = np.array(mag_u_total).reshape((len(f['ID'][:]),1))
-            mag_g_total = np.array(mag_g_total).reshape((len(f['ID'][:]),1))
-            mag_r_total = np.array(mag_r_total).reshape((len(f['ID'][:]),1))
-            mag_i_total = np.array(mag_i_total).reshape((len(f['ID'][:]),1))
-            mag_z_total = np.array(mag_z_total).reshape((len(f['ID'][:]),1))
-            mag_y_total = np.array(mag_y_total).reshape((len(f['ID'][:]),1))
-            magerr_nuv_total = np.array(magerr_nuv_total).reshape((len(f['ID'][:]),1))
-            magerr_u_total = np.array(magerr_u_total).reshape((len(f['ID'][:]),1))
-            magerr_g_total = np.array(magerr_g_total).reshape((len(f['ID'][:]),1))
-            magerr_r_total = np.array(magerr_r_total).reshape((len(f['ID'][:]),1))
-            magerr_i_total = np.array(magerr_i_total).reshape((len(f['ID'][:]),1))
-            magerr_z_total = np.array(magerr_z_total).reshape((len(f['ID'][:]),1))
-            magerr_y_total = np.array(magerr_y_total).reshape((len(f['ID'][:]),1))
-            snr_nuv_total = np.array(snr_nuv_total).reshape((len(f['ID'][:]),1))
-            snr_u_total = np.array(snr_u_total).reshape((len(f['ID'][:]),1))
-            snr_g_total = np.array(snr_g_total).reshape((len(f['ID'][:]),1))
-            snr_r_total = np.array(snr_r_total).reshape((len(f['ID'][:]),1))
-            snr_i_total = np.array(snr_i_total).reshape((len(f['ID'][:]),1))
-            snr_z_total = np.array(snr_z_total).reshape((len(f['ID'][:]),1))
-            snr_y_total = np.array(snr_y_total).reshape((len(f['ID'][:]),1))
+            mag_nuv_total = np.array(mag_nuv_total).reshape((len(ids),1))
+            mag_u_total = np.array(mag_u_total).reshape((len(ids),1))
+            mag_g_total = np.array(mag_g_total).reshape((len(ids),1))
+            mag_r_total = np.array(mag_r_total).reshape((len(ids),1))
+            mag_i_total = np.array(mag_i_total).reshape((len(ids),1))
+            mag_z_total = np.array(mag_z_total).reshape((len(ids),1))
+            mag_y_total = np.array(mag_y_total).reshape((len(ids),1))
+            magerr_nuv_total = np.array(magerr_nuv_total).reshape((len(ids),1))
+            magerr_u_total = np.array(magerr_u_total).reshape((len(ids),1))
+            magerr_g_total = np.array(magerr_g_total).reshape((len(ids),1))
+            magerr_r_total = np.array(magerr_r_total).reshape((len(ids),1))
+            magerr_i_total = np.array(magerr_i_total).reshape((len(ids),1))
+            magerr_z_total = np.array(magerr_z_total).reshape((len(ids),1))
+            magerr_y_total = np.array(magerr_y_total).reshape((len(ids),1))
+            snr_nuv_total = np.array(snr_nuv_total).reshape((len(ids),1))
+            snr_u_total = np.array(snr_u_total).reshape((len(ids),1))
+            snr_g_total = np.array(snr_g_total).reshape((len(ids),1))
+            snr_r_total = np.array(snr_r_total).reshape((len(ids),1))
+            snr_i_total = np.array(snr_i_total).reshape((len(ids),1))
+            snr_z_total = np.array(snr_z_total).reshape((len(ids),1))
+            snr_y_total = np.array(snr_y_total).reshape((len(ids),1))
         
-        if context.options['apply_el_detect'] == True:
+        matched = context.options['apply_el_detect'] and settings.get('line_detection_model') == 'matched_filter_snr'
+        if matched:
+            # Reserve the existing EL columns until flux_ujy_model has been calibrated.
+            gv_el_flag = gi_el_flag = np.zeros(len(ids))
+        elif context.options['apply_el_detect']:
             print('Start detecting emission lines of {0}:\n'.format(hdf5filename))
             # initialize the Qtable list
             gv_noisy_lines = []
@@ -386,7 +393,7 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
             gi_noisy_lines = []
             gi_intrinsic_lines = []
             # detect emission lines in both intrinsic and noisy spectra in GV and GI band
-            for i in (range(len(f['ID'][:]))):
+            for i in (range(len(ids))):
                 gv_noisy_lines.append(emulator.el_detect(gvwave,padded_data_dict['padded_gv_ujy_with_noise'][i],gv_initial,gv_end,context.config['noisy_el_detect_th']))
                 gv_intrinsic_lines.append(emulator.el_detect(gvwave,gv_ujy[i],gv_initial,gv_end,context.config['intri_el_detect_th']))
                 gi_noisy_lines.append(emulator.el_detect(giwave,padded_data_dict['padded_gi_ujy_with_noise'][i],gi_initial,gi_end,context.config['noisy_el_detect_th']))
@@ -408,11 +415,11 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
             gi_el_snr = emulator.get_el_snr(padded_data_dict['padded_gi_snr'],gi_el_flag,gi_detect_el,gi_initial,context.config['gi_elwidth'])
 
         # saveing data 
-        parameters_desi, parameters_desi_names = desi_parameters(len(f['ID']),
+        parameters_desi, parameters_desi_names = desi_parameters(len(ids),
             raall, decall, zall, maggall, magrall, magzall,
             ntotal, retotal, patotal, artotal, m_starall)
 
-        parameters_grism, parameters_grism_names = grism_parameters(len(f['ID']),
+        parameters_grism, parameters_grism_names = grism_parameters(len(ids),
             (grism_stats['gu_rms_in_e'], grism_stats['gv_rms_in_e'], grism_stats['gi_rms_in_e']),
             (grism_stats['gu_snr_mean'], grism_stats['gv_snr_mean'], grism_stats['gi_snr_mean']),
             wave_offsets=(grism_offsets['gu_wave_off'], grism_offsets['gv_wave_off'], grism_offsets['gi_wave_off'])
@@ -426,12 +433,10 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
         
         with atomic_hdf5(destination) as file:
 
-            dataset1 = file.create_dataset('ID', data = f['ID'][:], dtype=f['ID'].dtype)
+            dataset1 = file.create_dataset('ID', data = ids, dtype=ids.dtype)
             dataset2 = file.create_dataset('parameters_desi', data = parameters_desi)
             dataset2.attrs['name'] = parameters_desi_names
             
-            dataset99 = file.create_dataset('parameters_grism', data=parameters_grism)
-            dataset99.attrs['name'] = parameters_grism_names
 
             if context.options['apply_photometric'] == True:
                 dataset98 = file.create_dataset('parameters_phot', data = parameters_phot)
@@ -447,7 +452,7 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
                 paired=True)
             group_gu, group_gv, group_gi = (groups[band] for band in ('GU', 'GV', 'GI'))
 
-            if context.options['apply_el_detect']:
+            if context.options['apply_el_detect'] and not matched:
                 write_legacy_el_products((
                     (group_gv, gv_intri_el, gv_detect_el, gv_el_snr, gv_el_details),
                     (group_gi, gi_intri_el, gi_detect_el, gi_el_snr, gi_el_details)), context.operations)
@@ -457,7 +462,12 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
             write_common_products(file, {'GU': group_gu, 'GV': group_gv, 'GI': group_gi},
                 f, settings, resources, prepared, extraction_rows, mge_rows, covariance_rows,
                 paired=True, operations=context.operations)
-            if context.options['apply_el_detect']:
+            if matched:
+                from cess.pipeline.support import write_matched_catalogs
+                flags = write_matched_catalogs(file, file, emulator, settings, context.operations)
+                parameters_grism = np.column_stack([parameters_grism[:, :-2], *flags.values()])
+                parameters_grism_names = parameters_grism_names[:-2] + [b.lower()+'_el_flag' for b in flags]
+            elif context.options['apply_el_detect']:
                 write_line_measurements(group_gv, emulator, gv_noisy_lines, gv_intrinsic_lines, settings)
                 write_line_measurements(group_gi, emulator, gi_noisy_lines, gi_intrinsic_lines, settings)
                 write_el_details(group_gv, gv_wce_details, suffix='_wce')
@@ -465,6 +475,8 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
                 write_line_measurements(group_gv, emulator, gv_noisy_wce_lines, gv_intrinsic_lines, settings, suffix='_wce')
                 write_line_measurements(group_gi, emulator, gi_noisy_wce_lines, gi_intrinsic_lines, settings, suffix='_wce')
 
+            dataset99 = file.create_dataset('parameters_grism', data=parameters_grism)
+            dataset99.attrs['name'] = parameters_grism_names
             record_runner_provenance(file, context.config, {
                 'apply_morphology_effect': context.options['apply_morphology_effect'],
                 'apply_wavelength_calibration_error': context.options['apply_wavelength_calibration_error'],

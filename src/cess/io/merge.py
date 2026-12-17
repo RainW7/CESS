@@ -16,17 +16,18 @@ import h5py
 import numpy as np
 
 from cess._version import __version__
+from cess.config import ADAPTIVE_MODES
 from cess.contracts import MGE_MORPHOLOGY_FIELDS
 from .atomic import atomic_hdf5
 from .products import (BANDS, ProductView, _check_members, _copy_attrs, _kind_mode,
                        _object_id, _sha256, _text, structure_product)
 
-_RANGE_ATTRIBUTES = {'source_start', 'source_stop', 'output_product'}
+_RANGE_ATTRIBUTES = {'source_start', 'source_stop', 'output_product', 'redshift_mismatch_count'}
 _GENERATION_ATTRIBUTES = ('schema_version', 'pipeline_stage', 'input_sha256',
     'input_product', 'config_json', 'switches_json', 'master_seed',
     'random_stream_version', 'code_sha256_json', 'resource_sha256_json',
     'software_version', 'cess_repair_revision')
-_ROOT_SOURCE = {'ID', 'input_row_indices', 'data_mask', 'input_quality_flags',
+_ROOT_SOURCE = {'ID', 'spectral_redshift', 'input_row_indices', 'data_mask', 'input_quality_flags',
     'parameters_desi', 'parameters_grism', 'parameters_phot', 'zero_order_phot'}
 _PHOT_FIELDS = {'model_flux_ujy', 'model_mag', 'observed_flux_ujy', 'flux_error_ujy',
     'statistical_flux_error_ujy', 'systematic_flux_error_ujy', 'total_flux_error_ujy',
@@ -92,7 +93,7 @@ def _group_allowed(path, mode):
     if parts[0] in ('photometry', 'zero_order'):
         bands = ('nuv', 'u', 'g', 'r', 'i', 'z', 'y') if parts[0] == 'photometry' else BANDS
         return len(parts) == 2 and parts[1] in bands
-    if parts[0] not in ('GV', 'GI'):
+    if parts[0] not in BANDS:
         return False
     variants = ('', '_wce') if mode == 'paired-wce' else ('',)
     if len(parts) == 2:
@@ -122,25 +123,25 @@ def _category(path, mode):
             return 'shared'
         source = _BASE_SOURCE | ({name + '_0th' for name in _BASE_SOURCE - {'flux_ujy'}}
             if mode == 'standard' else {name + '_wce' for name in _PAIRED_SOURCE})
-        if name in source:
+        if name == 'forced_lines' or (mode == 'paired-wce' and name == 'forced_lines_wce'):
+            return 'compound_source_row'
+        if name in source or name in ('band_valid_mask', 'line_fwhm_aa'):
             return 'source'
-        if parts[0] in ('GV', 'GI'):
-            for stem in ('intri_el_', 'detect_el_'):
-                fields = {'id', 'wave', 'idx', 'elnumber'} | ({'snr'} if stem.startswith('detect') else set())
-                if name in {stem + field for field in fields}:
-                    return 'row_id' if name == stem + 'id' else 'sparse'
+        for stem in ('intri_el_', 'detect_el_'):
+            fields = {'id', 'wave', 'idx', 'elnumber'} | ({'snr'} if stem.startswith('detect') else set())
+            if name in {stem + field for field in fields}:
+                return 'row_id' if name == stem + 'id' else 'sparse'
     variants = ('', '_wce') if mode == 'paired-wce' else ('',)
-    if parts[0] in ('GV', 'GI'):
-        if len(parts) == 3:
-            if name in {'el_diagnostics' + suffix for suffix in variants} and parts[2] == 'pairs':
-                return 'compound_id'
-            if name in {'line_measurements' + suffix for suffix in variants} and parts[2] in ('candidates', 'truth'):
-                return 'compound_source_row'
-        if len(parts) == 4 and name in {'el_diagnostics' + suffix for suffix in variants}:
-            counts = {'candidates': 'candidate_el_number', 'missed': 'missed_el_number',
-                      'false_positive': 'false_el_number'}
-            if parts[2] in counts and parts[3] in ('id', 'wave', 'idx', counts[parts[2]]):
-                return 'row_id' if parts[3] == 'id' else 'sparse'
+    if len(parts) == 3:
+        if name in {'el_diagnostics' + suffix for suffix in variants} and parts[2] == 'pairs':
+            return 'compound_id'
+        if name in {'line_measurements' + suffix for suffix in variants} and parts[2] in ('candidates', 'truth'):
+            return 'compound_source_row'
+    if len(parts) == 4 and name in {'el_diagnostics' + suffix for suffix in variants}:
+        counts = {'candidates': 'candidate_el_number', 'missed': 'missed_el_number',
+                  'false_positive': 'false_el_number'}
+        if parts[2] in counts and parts[3] in ('id', 'wave', 'idx', counts[parts[2]]):
+            return 'row_id' if parts[3] == 'id' else 'sparse'
     raise ValueError('Unknown simulation dataset; source axis cannot be guessed: ' + path)
 
 
@@ -241,8 +242,6 @@ def _prepare(sources, destination, expected_input, chunk_rows):
             signature, digest = _stable_hash(path)
             expected = dict(path=str(path), signature=signature, sha256=digest)
             raw = stack.enter_context(h5py.File(path, 'r'))
-            if 'ID' not in raw or not isinstance(raw['ID'], h5py.Dataset) or raw['ID'].ndim != 1:
-                raise ValueError('Expected original input requires one-dimensional ID')
         reference_raw = stack.enter_context(h5py.File(paths[0], 'r'))
         reference_view = ProductView(reference_raw)
         schema = reference_view.schema_version
@@ -253,6 +252,9 @@ def _prepare(sources, destination, expected_input, chunk_rows):
         if kind != 'simulation':
             raise ValueError('EL-only products cannot be merged')
         config, options = _generation(reference)
+        if raw is not None:
+            from .catalog_adapter import catalog_adapter
+            original_ids = catalog_adapter(raw, config).ids
         reference_count = len(reference['ID'])
         ref_groups, leaves = _tree(reference, mode, reference_count)
         for path in paths:
@@ -276,6 +278,12 @@ def _prepare(sources, destination, expected_input, chunk_rows):
                 if (start < 0 or stop - start != count or rows.dtype.kind not in 'iu' or
                         rows.shape != (count,) or not np.array_equal(rows, np.arange(start, stop))):
                     raise ValueError('Source rows must match one contiguous original input interval: ' + str(path))
+                if config.get('spectral_extraction', {}).get('mode') in ADAPTIVE_MODES:
+                    aperture = source['spectral_extraction']
+                    if (aperture.attrs.get('band_order') != ','.join(BANDS) or
+                            any(aperture[field].shape != (count, len(BANDS)) for field in
+                                ('source_fraction', 'spatial_pixels', 'profile_height_sum'))):
+                        raise ValueError('Invalid source-by-band extraction geometry: ' + str(path))
                 groups, actual_leaves = _tree(source, mode, count)
                 if set(groups) != set(ref_groups) or actual_leaves != leaves:
                     raise ValueError('Simulation group/dataset sets differ: ' + str(path))
@@ -293,16 +301,17 @@ def _prepare(sources, destination, expected_input, chunk_rows):
                 from .manifest import _structure
                 _structure(source, count, mode, options, config=config)
                 if raw is not None:
-                    if stop > len(raw['ID']) or not _same_dtype(source['ID'].dtype, raw['ID'].dtype):
+                    if stop > len(original_ids) or not _same_dtype(source['ID'].dtype, original_ids.dtype):
                         raise ValueError('Original input ID shape/dtype differs from product')
                     if _text(source.attrs['input_sha256']) != expected['sha256']:
                         raise ValueError('Original input SHA256 differs from product generation')
                     for first in range(0, count, chunk_rows):
                         last = min(first + chunk_rows, count)
-                        if not np.array_equal(source['ID'][first:last], raw['ID'][start + first:start + last]):
+                        if not np.array_equal(source['ID'][first:last], original_ids[start + first:start + last]):
                             raise ValueError('Original input ID/order differs from product')
                 entries.append(dict(path=str(path), signature=signature, sha256=digest,
                     source_start=start, source_stop=stop, rows=count,
+                    redshift_mismatch_count=int(source.attrs.get('redshift_mismatch_count', 0)),
                     shapes={name: source[name].shape for name in leaves}))
             if _signature(path) != signature:
                 raise ValueError('Source changed during merge planning: ' + str(path))
@@ -322,9 +331,9 @@ def _prepare(sources, destination, expected_input, chunk_rows):
             source_products=[{key: value for key, value in entry.items()
                 if key not in ('signature', 'shapes')} for entry in entries],
             expected_input=None if expected is None else expected['path'],
-            original_input_rows=None if raw is None else len(raw['ID']),
+            original_input_rows=None if raw is None else len(original_ids),
             covers_entire_input=(None if raw is None else
-                entries[0]['source_start'] == 0 and entries[-1]['source_stop'] == len(raw['ID'])))
+                entries[0]['source_start'] == 0 and entries[-1]['source_stop'] == len(original_ids)))
     return plan, entries, leaves, expected, config, options
 
 
@@ -372,6 +381,9 @@ def merge_products(sources, destination, *, expected_input=None, chunk_rows=128,
                 if name not in _RANGE_ATTRIBUTES:
                     attr = first.attrs.get_id(name)
                     output.attrs.create(name, first.attrs[name], dtype=attr.dtype, shape=attr.shape)
+            mismatches = sum(entry['redshift_mismatch_count'] for entry in entries)
+            if mismatches:
+                output.attrs['redshift_mismatch_count'] = mismatches
             output.attrs['source_start'] = plan['source_start']
             output.attrs['source_stop'] = plan['source_stop']
             groups, _ = _tree(first, plan['mode'], entries[0]['rows'])

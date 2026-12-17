@@ -34,7 +34,7 @@ POLICY = {
 }
 
 
-def parameter_quality_flags(parameters):
+def parameter_quality_flags(parameters, *, optional_mag_z=False):
     """Return uint32 flags (n_source,) from an Astropy table or column mapping.
 
     RA/DEC are degrees, magnitudes are AB, mass is log10(M*/Msun). Missing
@@ -47,6 +47,10 @@ def parameter_quality_flags(parameters):
     # Missing/sentinel values there must not discard an otherwise usable SED.
     values = np.column_stack([np.asarray(parameters[name], dtype=float)
                               for name in ACTIVE_PARAMETERS])
+    if optional_mag_z:
+        # Physical morphology does not require a magnitude. Preserve the
+        # missing values in the published table, omit only this safety check.
+        values[:, 2] = 0.
     flags = np.zeros(values.shape[0], dtype=np.uint32)
     flags[~np.isfinite(values).all(axis=1)] |= np.uint32(1)
     def outside(array, lower, upper):
@@ -57,14 +61,21 @@ def parameter_quality_flags(parameters):
     return flags
 
 
-def input_quality_flags(parameters, flux, redshift):
+def redshift_mismatch_mask(parameters, redshift):
+    """Flag finite |z_parameter - z_spectrum| > 1e-6 without rejecting rows."""
+    param = np.asarray(parameters['z_{MAL}'], float)
+    spec = np.asarray(redshift, float)
+    return np.isfinite(param) & np.isfinite(spec) & (np.abs(param-spec) > 1.e-6)
+
+
+def input_quality_flags(parameters, flux, redshift, *, optional_mag_z=False):
     """Check source-aligned metadata and SED values before response convolution.
 
     flux must be (n_source,n_wave), redshift (n_source,). Shared wavelength
     validity is a file-contract error checked by the existing spectral operator.
     No inputs are modified. Bit 256 is added after the operator's support check.
     """
-    flags = parameter_quality_flags(parameters)
+    flags = parameter_quality_flags(parameters, optional_mag_z=optional_mag_z)
     flux, redshift = np.asarray(flux), np.asarray(redshift)
     if flux.ndim != 2 or flux.shape[0] != flags.size or redshift.shape != flags.shape:
         raise ValueError('Input quality expects source-aligned parameters, flux (N,W) and redshift (N,).')
@@ -75,7 +86,20 @@ def input_quality_flags(parameters, flux, redshift):
     return flags
 
 
-def write_input_quality(handle, flags):
+PER_BAND_POLICY = dict(POLICY, support='at least one band must have wavelength/LSF support',
+                       unchecked_passthrough_parameters=[],
+                       optional_colors='finite MAG_G and MAG_R inform the morphology prior only')
+
+
+def quality_policy(per_band, optional_mag_z):
+    policy = PER_BAND_POLICY if per_band else POLICY
+    if optional_mag_z:
+        return dict(policy, active_parameters=[k for k in ACTIVE_PARAMETERS if k != 'MAG_Z'],
+                    optional_colors='missing MAG_Z, physical morphology without color prior')
+    return policy
+
+
+def write_input_quality(handle, flags, *, per_band=False, optional_mag_z=False):
     """Write one source-aligned bitmask, with self-contained policy and legend."""
     dataset = handle.create_dataset('input_quality_flags', data=np.asarray(flags, dtype=np.uint32))
     dataset.attrs['unit'] = '1'
@@ -83,5 +107,5 @@ def write_input_quality(handle, flags):
     dataset.attrs['policy_version'] = POLICY_VERSION
     dataset.attrs['flag_masks'] = np.array(list(FLAG_MEANINGS), dtype=np.uint32)
     dataset.attrs['flag_meanings'] = ' '.join(FLAG_MEANINGS.values())
-    dataset.attrs['policy_json'] = json.dumps(POLICY, sort_keys=True)
+    dataset.attrs['policy_json'] = json.dumps(quality_policy(per_band, optional_mag_z), sort_keys=True)
     return dataset

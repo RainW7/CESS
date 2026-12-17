@@ -16,6 +16,8 @@ import tempfile
 import h5py
 import numpy as np
 
+from cess.config import ADAPTIVE_MODES
+from cess.contracts import FORCED_LINE_DTYPE, NATIVE_COVARIANCE_MODEL
 from cess.config.loader import load_config
 from cess.instrument.spectral import window_indices
 from cess.io.products import ProductView, open_product
@@ -86,11 +88,8 @@ def snapshot(config, options, mode, seed, jobs, output_layout='legacy'):
         raise ValueError('Manifest seed must be a nonnegative integer or None.')
     config = load_config(config)
     from cess.provenance import code_sha256
-    resources = {}
-    for name, value in config.items():
-        if (name.endswith(('_path', '_pkl')) and isinstance(value, (str, os.PathLike))
-                and Path(value).is_file()):
-            resources[name] = dict(path=str(Path(value).resolve()), sha256=_sha256(value))
+    from cess.provenance import resource_identities
+    resources = resource_identities(config, _sha256)
     paths = sorted({_input(job) for job in jobs})
     return dict(config=_json_value(config), options=normalise_options(options), mode=mode,
                 output_layout=output_layout,
@@ -102,6 +101,14 @@ def snapshot(config, options, mode, seed, jobs, output_layout='legacy'):
                               if mode == 'el-detect' else {})
 
 
+def _select_input(source, job):
+    start, stop = job.get('source_start', 0), job.get('source_stop')
+    if job['mode'] == 'el-detect':
+        return SourceSelection(source, start, stop)
+    from .catalog_adapter import select_catalog
+    return select_catalog(source, job.get('config', {}), start, stop)
+
+
 def expected_product(job):
     """Resolve exactly the existing runner's whole-file/source-slice name."""
     mode = job['mode']
@@ -109,7 +116,7 @@ def expected_product(job):
         raise ValueError('Unknown manifest mode: ' + str(mode))
     _output_layout(job)
     with _source_product(_input(job), mode) as source:
-        selected = SourceSelection(source, job.get('source_start', 0), job.get('source_stop'))
+        selected = _select_input(source, job)
         if mode == 'el-detect' and len(selected['ID']) == selected.total_sources:
             filename = 'elg_info_' + Path(job['filename']).name
         else:
@@ -137,7 +144,12 @@ def _dataset(handle, name, shape=None, ndim=None):
     return data
 
 
-def _ragged_peaks(handle, stem, count_name, count, wave, initial, end, with_snr=False):
+def _aligned_centers(wave, indices, centers, refined):
+    tolerance = .500001*np.max(np.diff(wave)) if refined else 0.
+    return np.all(np.isclose(centers, wave[indices], rtol=1.e-12, atol=tolerance))
+
+
+def _ragged_peaks(handle, stem, count_name, count, wave, initial, end, with_snr=False, refined=False):
     """Validate parallel source-grouped peak arrays; return flattened centers."""
     ids = _dataset(handle, stem + 'id', ndim=1)[:]
     _require(ids.dtype.kind in 'iu' and np.all((ids >= 0) & (ids < count)),
@@ -164,7 +176,7 @@ def _ragged_peaks(handle, stem, count_name, count, wave, initial, end, with_snr=
         _require(np.all((indices >= 0) & (indices < end-initial) & (full < len(wave))),
                  'Emission-line peak index outside spectrum: ' + stem)
         _require(np.all(np.isfinite(values['wave'])) and
-                 np.all(np.isclose(values['wave'], wave[full], rtol=1.e-12, atol=0.)),
+                 _aligned_centers(wave, full, values['wave'], refined),
                  'Emission-line wavelength/index mismatch: ' + stem)
         result.extend((int(source), int(index), float(center))
                       for index, center in zip(full, values['wave']))
@@ -176,11 +188,14 @@ def _flat_measurements(handle, band, suffix, count, wave, config, covariance_kno
     prefix = band + '/line_measurements' + suffix
     _require(prefix in handle, 'Missing line measurement group: ' + prefix)
     group = handle[prefix]
-    _require(_text(group.attrs.get('algorithm', '')) == 'cess-affine-sideband-window-v1',
+    matched = config.get('line_detection_model') == 'matched_filter_snr'
+    algorithm = 'cess-matched-filter-v1' if matched else 'cess-affine-sideband-window-v1'
+    _require(_text(group.attrs.get('algorithm', '')) == algorithm,
              'Unknown line measurement algorithm: ' + prefix)
-    _require(json.loads(_text(group.attrs.get('window_config_json', '{}'))) == config['line_measurement'],
+    _require(json.loads(_text(group.attrs.get('window_config_json', '{}'))) == config['line_detection' if matched else 'line_measurement'],
              'Line window config mismatch: ' + prefix)
-    covariance_label = COVARIANCE_MODEL if covariance_known else 'unknown; metrics unavailable'
+    covariance_label = covariance_known if isinstance(covariance_known, str) else (
+        COVARIANCE_MODEL if covariance_known else 'unknown; metrics unavailable')
     _require(_text(group.attrs.get('covariance_model', '')) == covariance_label,
              'Line covariance metadata mismatch: ' + prefix)
     tables = {}
@@ -198,18 +213,27 @@ def _flat_measurements(handle, band, suffix, count, wave, config, covariance_kno
         _require(len(set(keys)) == len(keys), 'Duplicate line measurement source/peak ID: ' + data.name)
         _require(np.all((centers >= 0) & (centers < len(wave))), 'Line center outside spectrum: ' + data.name)
         _require(np.all(np.isfinite(rows['center_wave'])) and
-                 np.all(np.isclose(rows['center_wave'], wave[centers], rtol=1.e-12, atol=0.)),
+                 _aligned_centers(wave, centers, rows['center_wave'], matched),
                  'Line center wavelength/index mismatch: ' + data.name)
-        design = config['line_measurement']
-        width, side, gap = (design['line_width_pixels'][band], design['sideband_width_pixels'],
-                             design['sideband_gap_pixels'])
-        start = centers-width//2
-        bounds = dict(line_start=start, line_stop=start+width,
-            left_start=start-gap-side, left_stop=start-gap,
-            right_start=start+width+gap, right_stop=start+width+gap+side,
-            nline=width, nside=2*side)
-        _require(all(np.all(rows[field] == value) for field, value in bounds.items()),
-                 'Line window index/config mismatch: ' + data.name)
+        if matched:
+            edges = [rows[k] for k in ('left_start', 'left_stop', 'line_start', 'line_stop',
+                                       'right_start', 'right_stop')]
+            _require(np.all(edges[0] >= 0) and np.all(edges[-1] <= len(wave)) and
+                     all(np.all(a <= b) for a, b in zip(edges, edges[1:])) and
+                     np.all(rows['nline'] == edges[3]-edges[2]) and
+                     np.all(rows['nside'] == edges[1]-edges[0]+edges[5]-edges[4]),
+                     'Invalid adaptive line bounds: ' + data.name)
+        else:
+            design = config['line_measurement']
+            width, side, gap = (design['line_width_pixels'][band], design['sideband_width_pixels'],
+                                 design['sideband_gap_pixels'])
+            start = centers-width//2
+            bounds = dict(line_start=start, line_stop=start+width,
+                left_start=start-gap-side, left_stop=start-gap,
+                right_start=start+width+gap, right_stop=start+width+gap+side,
+                nline=width, nside=2*side)
+            _require(all(np.all(rows[field] == value) for field, value in bounds.items()),
+                     'Line window index/config mismatch: ' + data.name)
         if not covariance_known or missing_spectra:
             unavailable_flag = 256 if missing_spectra else 512
             _require(np.all(~rows['valid']) and np.all((rows['flag'] & unavailable_flag) != 0),
@@ -231,7 +255,8 @@ def _el_tables(handle, count, band, wave, config, flat=False, suffix='', covaria
     initial, end = window_indices(config, band, wave)
     tables = _flat_measurements(handle, band, suffix, count, wave, config,
                                 covariance_known, missing_spectra)
-    if baseline_truth is not None:
+    matched = config.get('line_detection_model') == 'matched_filter_snr'
+    if baseline_truth is not None and not matched:
         _require(set(tables['truth']) == set(baseline_truth) and
                  all((row['center_index'], row['center_wave']) ==
                      (baseline_truth[key]['center_index'], baseline_truth[key]['center_wave'])
@@ -241,7 +266,7 @@ def _el_tables(handle, count, band, wave, config, flat=False, suffix='', covaria
         prefix = band.lower() + '_' if flat else band + '/'
         for kind in ('intri', 'detect'):
             legacy[kind] = _ragged_peaks(handle, prefix + kind + '_el_', 'elnumber',
-                count, wave, initial, end, with_snr=kind == 'detect')
+                count, wave, initial, end, with_snr=kind == 'detect', refined=matched)
         _require(legacy['intri'] == _peak_values(tables['truth']), 'Truth table differs from intrinsic peaks: ' + band)
     diagnostic = band + '/el_diagnostics' + suffix
     _require(diagnostic in handle, 'Missing emission-line diagnostics: ' + band)
@@ -249,7 +274,7 @@ def _el_tables(handle, count, band, wave, config, flat=False, suffix='', covaria
     for kind, number in (('candidates', 'candidate_el_number'), ('missed', 'missed_el_number'),
                           ('false_positive', 'false_el_number')):
         ragged[kind] = _ragged_peaks(handle, diagnostic + '/' + kind + '/', number,
-                                     count, wave, initial, end)
+                                     count, wave, initial, end, refined=matched)
     _require(ragged['candidates'] == _peak_values(tables['candidates']),
              'Candidate measurements differ from detector peaks: ' + band)
     pairs = _dataset(handle, diagnostic + '/pairs', ndim=1)
@@ -285,11 +310,11 @@ def _el_tables(handle, count, band, wave, config, flat=False, suffix='', covaria
     return tables['truth']
 
 
-def _covariance_dataset(handle, band, suffix, count, width):
+def _covariance_dataset(handle, band, suffix, count, width, label):
     data = _dataset(handle, band + '/covariance_lag1' + suffix, shape=(count, width-1))
     _require(data.dtype == np.dtype('float64'), 'Wrong covariance dtype: ' + data.name)
     for attr, expected in (('unit', 'uJy^2'), ('axis_order', 'source,pixel_pair'),
-                            ('covariance_model', COVARIANCE_MODEL)):
+                            ('covariance_model', label)):
         _require(_text(data.attrs.get(attr, '')) == expected, 'Covariance metadata mismatch: ' + data.name)
 
 
@@ -297,6 +322,12 @@ def _profile_provenance(description, state):
     """Check legacy unknown provenance or an explicitly selected C7 binding."""
     _require(description.get('schema') == 'cess.profile_library_description',
              'Unknown profile-library provenance schema')
+    if state['config']['spectral_extraction']['mode'] in ADAPTIVE_MODES:
+        from cess.morphology.fast_mge import basis_provenance
+        _require(description == basis_provenance() and
+                 description['resources']['source_basis'] == state['resource_sha256']['sersic_mge_1d_v11'],
+                 'Adaptive MGE source-basis mismatch')
+        return
     if state['config']['spectral_extraction']['mode'] == 'mge_strip':
         from cess.morphology.runtime import load_mge_source_library, verify_mge_source_binding
         expected = load_mge_source_library(state['config'])['provenance']
@@ -416,9 +447,11 @@ def _verify_extraction(handle, count, mode, state, source):
         _same_attributes(target.attrs, parent.attrs, 'spectral_extraction')
         _require(set(target) == set(fields), 'Wrong inherited extraction fields')
         for name in fields:
-            actual, original = _dataset(target, name, shape=(count,)), parent[name]
+            adaptive = parent.attrs.get('band_order') == 'GU,GV,GI'
+            shape = (count, 3) if adaptive and name != 'valid' else (count,)
+            actual, original = _dataset(target, name, shape=shape), parent[name]
             # SourceSelection returns _SelectedDataset proxies, not h5py.Dataset.
-            _require(original.shape == (count,) and actual.dtype == original.dtype and
+            _require(original.shape == shape and actual.dtype == original.dtype and
                      _attribute_equal(actual[:], original[:]), 'Inherited extraction values differ: ' + name)
             _same_attributes(actual.attrs, original.attrs, name)
         return
@@ -430,11 +463,15 @@ def _verify_extraction(handle, count, mode, state, source):
              'Spectral extraction model/config mismatch')
     _require(set(group) == set(fields), 'Wrong spectral extraction fields')
     values = {}
+    adaptive = design['mode'] in ADAPTIVE_MODES
+    if adaptive:
+        _require(group.attrs.get('band_order') == 'GU,GV,GI', 'Wrong adaptive band order')
     for name in fields:
-        data = _dataset(group, name, shape=(count,))
+        per_band = adaptive and name != 'valid'
+        data = _dataset(group, name, shape=(count, 3) if per_band else (count,))
         _require(data.dtype == np.dtype(bool if name == 'valid' else float),
                  'Wrong spectral extraction dtype: ' + name)
-        _require(_text(data.attrs.get('axis_order', '')) == 'source' and
+        _require(_text(data.attrs.get('axis_order', '')) == ('source,band' if per_band else 'source') and
                  _text(data.attrs.get('unit', '')) == ('pixel' if name == 'spatial_pixels' else '1'),
                  'Wrong spectral extraction metadata: ' + name)
         values[name] = data[:]
@@ -446,7 +483,12 @@ def _verify_extraction(handle, count, mode, state, source):
     _require(np.all(np.isfinite(fraction)) and np.all((fraction >= 0) & (fraction <= 1)) and
              np.all(np.isfinite(pixels)) and np.all((pixels > 0) & (pixels == np.floor(pixels))) and
              np.all(np.isfinite(height_sum)) and np.all(height_sum > 0), 'Invalid extraction numerical values')
-    if design['mode'] != 'mge_strip':
+    if adaptive:
+        _require(np.all(fraction > 0) and np.allclose(fraction, height_sum, atol=1.e-12, rtol=0)
+                 and np.all((pixels >= design['min_spatial_pixels']) &
+                            (pixels <= design['max_spatial_pixels']) & (pixels % 2 == 1)),
+                 'Invalid adaptive aperture geometry')
+    elif design['mode'] != 'mge_strip':
         _require(np.all(fraction == (1. if design['mode'] == 'legacy_full' else design['source_fraction'])),
                  'Extraction fraction differs from selected model')
     if design['mode'] == 'explicit':
@@ -538,7 +580,7 @@ def _verify_mge_morphology(handle, count, mode, state, source):
     verify_mge_source_binding(state['config'], description)
 
 
-def _input_quality(handle, count, mode, source=None):
+def _input_quality(handle, count, mode, source=None, per_band=False):
     """Validate optional new quality flags; old parents retain unknown status."""
     present = 'input_quality_flags' in handle
     if mode == 'el-detect':
@@ -546,7 +588,7 @@ def _input_quality(handle, count, mode, source=None):
         _require(present == inherited, 'EL input quality availability differs from parent')
     if not present:
         return
-    from cess.io.input_quality import POLICY_VERSION, POLICY, FLAG_MEANINGS
+    from cess.io.input_quality import POLICY_VERSION, quality_policy, FLAG_MEANINGS
     data = _dataset(handle, 'input_quality_flags', shape=(count,))
     _require(data.dtype.kind == 'u' and data.dtype.itemsize == 4,
              'Input quality flags must be uint32')
@@ -554,8 +596,14 @@ def _input_quality(handle, count, mode, source=None):
     _require(_text(data.attrs.get('unit', '')) == '1' and
              _text(data.attrs.get('axis_order', '')) == 'source',
              'Input quality flags require source axis and dimensionless unit')
+    policies = [quality_policy(band, optional) for optional in (False, True)
+                for band in ((False, True) if mode == 'el-detect' else (per_band,))]
+    if mode == 'el-detect':
+        policy = json.loads(_text(source['input_quality_flags'].attrs['policy_json']))
+        _require(policy in policies, 'Unknown parent quality policy')
+        policies = [policy]
     _require(_text(data.attrs.get('policy_version', '')) == POLICY_VERSION and
-             json.loads(_text(data.attrs.get('policy_json', 'null'))) == POLICY,
+             json.loads(_text(data.attrs.get('policy_json', 'null'))) in policies,
              'Input quality policy metadata differs from current policy')
     _require(np.array_equal(data.attrs.get('flag_masks'), np.array(list(FLAG_MEANINGS), dtype=np.uint32)) and
              _text(data.attrs.get('flag_meanings', '')) == ' '.join(FLAG_MEANINGS.values()),
@@ -582,16 +630,22 @@ def _input_quality(handle, count, mode, source=None):
 
 def _structure(handle, count, mode, options, source=None, config=None):
     config = json.loads(_text(handle.attrs['config_json'])) if config is None else config
-    _input_quality(handle, count, mode, source)
+    per_band = config.get('band_mask_policy') == 'per_band'
+    matched = config.get('line_detection_model') == 'matched_filter_snr'
+    line_bands = config.get('line_bands', ('GV', 'GI'))
+    native = config.get('wce_model', {}).get('mode') == 'wavelength_shift'
+    label = NATIVE_COVARIANCE_MODEL if native else COVARIANCE_MODEL
+    _input_quality(handle, count, mode, source, per_band)
     if mode == 'el-detect':
-        _dataset(handle, 'parameters_elg', shape=(count, 2))
-        for band in ('GV', 'GI'):
+        _dataset(handle, 'parameters_elg', shape=(count, len(line_bands)))
+        for band in line_bands:
             _require(source is not None, 'EL verification requires its immediate source product')
             wave = _dataset(source, band + '/wave', ndim=1)[:]
             def availability(suffix):
                 covariance_name = band + '/covariance_lag1' + suffix
-                known = (covariance_name in source and
-                         _text(source[covariance_name].attrs.get('covariance_model', '')) == COVARIANCE_MODEL)
+                model = (_text(source[covariance_name].attrs.get('covariance_model', ''))
+                         if covariance_name in source else '')
+                known = model if model in (COVARIANCE_MODEL, NATIVE_COVARIANCE_MODEL) else False
                 missing = any(band + '/' + name + suffix not in source for name in ('flux_ujy_with_noise', 'ferr'))
                 return known, missing
             known, missing = availability('')
@@ -605,7 +659,20 @@ def _structure(handle, count, mode, options, source=None, config=None):
         for table in ('parameters_desi', 'parameters_grism'):
             data = _dataset(handle, table, ndim=2)
             _require(data.shape[0] == count, 'Unaligned source table: ' + table)
-        _dataset(handle, 'data_mask', shape=(count,))
+        active = _dataset(handle, 'data_mask', shape=(count,))[:] == 1
+        if matched:
+            _dataset(handle, 'spectral_redshift', shape=(count,))
+        if per_band:
+            valid = []
+            for band in ('GU', 'GV', 'GI'):
+                data = _dataset(handle, band+'/band_valid_mask', shape=(count,))
+                _require(data.dtype == np.dtype(bool), 'Wrong band validity dtype')
+                valid.append(data[:])
+                if (~valid[-1]).any():
+                    _require(not handle[band+'/spec_mask'][~valid[-1]].any() and
+                             np.isnan(handle[band+'/flux_ujy_with_noise'][~valid[-1]]).all(),
+                             'Invalid band contains simulated pixels: '+band)
+            _require(np.array_equal(np.logical_or.reduce(valid), active), 'Band validity differs from data_mask')
         if options['apply_photometric']:
             table = _dataset(handle, 'parameters_phot', ndim=2)
             _require(table.shape[0] == count, 'Unaligned parameters_phot')
@@ -626,29 +693,66 @@ def _structure(handle, count, mode, options, source=None, config=None):
                 _dataset(handle, band + '/' + name, shape=(count, width))
             _dataset(handle, band + '/response_at_pixel_center', shape=(width,))
             _dataset(handle, band + '/sky_rate_e_s_pixel', shape=(count,))
-            _covariance_dataset(handle, band, '', count, width)
-            if mode == 'standard':
+            _covariance_dataset(handle, band, '', count, width, label)
+            if mode == 'standard' and not config.get('simulate_zero_order_1d_spectra', True):
+                _require(not any(name.endswith('_0th') for name in handle[band]),
+                         'Unexpected dispersed zero-order proxy')
+            elif mode == 'standard':
                 for name in names:
                     if name != 'flux_ujy':
                         _dataset(handle, band + '/' + name + '_0th', shape=(count, width))
                 _dataset(handle, band + '/response_at_pixel_center_0th', shape=(width,))
                 _dataset(handle, band + '/sky_rate_e_s_pixel_0th', shape=(count,))
-                _covariance_dataset(handle, band, '_0th', count, width)
+                _covariance_dataset(handle, band, '_0th', count, width, label)
             if mode == 'paired-wce':
                 for name in ('flux_elec_wce', 'flux_ujy_wce', 'flux_ujy_with_noise_wce',
                              'ferr_wce', 'snr_wce', 'flux_ujy_model_wce',
                              'detector_model_mask_wce', 'calibration_support_mask_wce'):
                     _dataset(handle, band + '/' + name, shape=(count, width))
-                _covariance_dataset(handle, band, '_wce', count, width)
-            if options['apply_el_detect'] and band in ('GV', 'GI'):
-                truth = _el_tables(handle, count, band, wave, config)
+                _covariance_dataset(handle, band, '_wce', count, width, label)
+            if matched:
+                widths = _dataset(handle, band+'/line_fwhm_aa', shape=(count,))[:]
+                valid = handle[band+'/band_valid_mask'][:] if per_band else active
+                _require(np.all(np.isfinite(widths[valid]) & (widths[valid] > 0)) and
+                         np.isnan(widths[~valid]).all(), 'Invalid source line widths: '+band)
+            if options['apply_el_detect'] and band in line_bands:
+                truth = _el_tables(handle, count, band, wave, config, covariance_known=label)
                 if mode == 'paired-wce':
-                    _el_tables(handle, count, band, wave, config, suffix='_wce', baseline_truth=truth)
+                    _el_tables(handle, count, band, wave, config, suffix='_wce', baseline_truth=truth, covariance_known=label)
         if mode == 'standard':
+            if not config.get('simulate_zero_order_1d_spectra', True):
+                _dataset(handle, 'zero_order_phot', shape=(count, 9))
+                fields = handle['parameters_grism'].attrs['name']
+                _require(not any(_text(field).startswith(('gu0_', 'gv0_', 'gi0_'))
+                                 or _text(field).endswith('_0th') for field in fields),
+                         'Unexpected zero-order grism columns')
             _require('zero_order' in handle, 'Missing zero_order photometry group')
             for band in ('GU', 'GV', 'GI'):
                 _dataset(handle, 'zero_order/' + band + '/valid', shape=(count,))
 
+    if matched and (mode == 'el-detect' or options['apply_el_detect']) and config['line_detection']['forced_catalog']:
+        parent = source if mode == 'el-detect' else handle
+        from cess.lines.matched_filter import ATOMIC_LINES
+        redshift = parent['spectral_redshift'][:]
+        for band in line_bands:
+            widths = parent[band+'/line_fwhm_aa'][:]
+            low, high = (config[band.lower()+key] for key in ('_min_wl', '_max_wl'))
+            variants = ('', '_wce') if band+'/ferr_wce' in parent else ('',)
+            for suffix in variants:
+                data = _dataset(handle, band+'/forced_lines'+suffix, ndim=1)
+                _require(data.dtype == FORCED_LINE_DTYPE, 'Wrong forced line dtype')
+                rows = data[:]
+                expected_count = 0
+                for name, rest in ATOMIC_LINES.items():
+                    obs = rest*(1+redshift)
+                    ids = np.flatnonzero(np.isfinite(widths) & (obs >= low) & (obs <= high))
+                    part = rows[rows['line_name'] == name.encode()]
+                    _require(np.array_equal(part['source_row'], ids) and np.all(part['rest_wave'] == rest)
+                             and np.allclose(part['obs_wave'], obs[ids], rtol=1.e-12)
+                             and np.array_equal(part['fwhm_eff_aa'], widths[ids]),
+                             'Forced line source or wavelength mismatch: '+data.name)
+                    expected_count += len(ids)
+                _require(len(rows) == expected_count, 'Unexpected forced transitions')
     def aligned(name, value):
         if isinstance(value, h5py.Dataset):
             order = _text(value.attrs.get('axis_order', ''))
@@ -690,7 +794,7 @@ def verify_product(job, snapshot, expected_sha256=None):
         digest = _sha256(path)
         _require(expected_sha256 is None or digest == expected_sha256, 'Output SHA256 mismatch')
         with _source_product(source_path, job['mode']) as source:
-            selected = SourceSelection(source, job.get('source_start', 0), job.get('source_stop'))
+            selected = _select_input(source, job)
             ids = selected['ID'][:]
             local_rows = selected.source_rows
             catalogue_rows = (selected['input_row_indices'][:] if job['mode'] == 'el-detect'

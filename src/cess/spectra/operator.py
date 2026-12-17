@@ -7,9 +7,9 @@ from collections.abc import Mapping
 import warnings
 import numpy as np
 
-from cess.constants import h
+from cess.constants import planck
 import cess.spectra.units as utils
-from cess.spectra.integration import bin_edges, convolve_to_bins, response_curve
+from cess.spectra.integration import bin_edges, convolve_to_bins, convolve_to_bins_multi, response_curve
 from cess.instrument.spectral import target_fwhm, output_wavelengths, MAX_SPECTRAL_PIXELS
 
 
@@ -117,7 +117,7 @@ class SpectraMixin:
         return np.sqrt(np.maximum(target ** 2 - template ** 2, 0.)) / 2.3548200450309493
 
     def kernels_convolve(self, highres_wave, highres_flux, redshift, grism, fwhm,
-                         responses=None):
+                         responses=None, *, pad_pixels=0):
         """Integrate a Gaussian LSF directly from the original SED to pixel bins.
 
         Input wavelength is a strictly increasing positive rest-Angstrom vector;
@@ -140,6 +140,11 @@ class SpectraMixin:
         add_noise without another throughput multiplication. With responses=None
         the four-return C1 API and center-response noise fallback remain usable.
 
+        Positive pad_pixels extends the returned grid on both sides for
+        morphology. The symmetric extension stops before the lower LSF
+        support would reach zero. Only response outside the native endpoints
+        may be zero-filled, and only with complete science-band calibration.
+
         Missing wavelength coverage within eight instrumental sigmas of output
         edges invalidates the entire source row; no constant extrapolation or
         boundary renormalization is used. Intrinsic unresolved features cannot
@@ -153,10 +158,19 @@ class SpectraMixin:
         if not np.isfinite(fwhm) or fwhm <= 0:
             raise ValueError('fwhm must be finite and positive, in arcsec.')
         new_wave = output_wavelengths(self.config, grism, fwhm_arcsec=fwhm)
-        n_pixel = len(new_wave)
         prefix = grism.lower()
-        edges = bin_edges(new_wave)
         target_sigma = target_fwhm(self.config, grism) / 2.3548200450309493
+        if (isinstance(pad_pixels, bool) or not isinstance(pad_pixels, (int, np.integer))
+                or pad_pixels < 0 or len(new_wave) + 2 * pad_pixels > MAX_SPECTRAL_PIXELS):
+            raise ValueError('Invalid pad_pixels for spectral grid')
+        if pad_pixels:
+            step = (new_wave[-1] - new_wave[0]) / (len(new_wave) - 1)
+            limit = (new_wave[0] - .5 * step - 8 * target_sigma) / step
+            pad = min(pad_pixels, max(0, int(np.ceil(limit)) - 1))
+            offsets = step * np.arange(1, pad + 1)
+            new_wave = np.r_[new_wave[0] - offsets[::-1], new_wave, new_wave[-1] + offsets]
+        n_pixel = len(new_wave)
+        edges = bin_edges(new_wave)
         # Use a conservative common support also for zero additional broadening.
         # Restrict LSF validity checks to the region that can feed these pixels.
         support = (edges[0] - 8. * target_sigma, edges[-1] + 8. * target_sigma)
@@ -168,6 +182,20 @@ class SpectraMixin:
                 if not isinstance(name, str) or not name or not isinstance(curve, (tuple, list)) or len(curve) != 2:
                     raise ValueError('Each response needs a nonempty string name and a two-array pair.')
                 response_wave, transmission = response_curve(*curve)
+                if pad_pixels:
+                    if (response_wave[0] > self.config[prefix + '_min_wl'] or
+                            response_wave[-1] < self.config[prefix + '_max_wl']):
+                        raise ValueError(f'Response {name} does not cover {grism} science band')
+                    # Adjacent floating-point knots avoid a spurious linear
+                    # ramp between the endpoint and the edge of the buffer.
+                    if response_wave[0] > support[0]:
+                        left = np.unique([support[0], np.nextafter(response_wave[0], 0.)])
+                        response_wave = np.r_[left, response_wave]
+                        transmission = np.r_[np.zeros_like(left), transmission]
+                    if response_wave[-1] < support[1]:
+                        right = np.unique([np.nextafter(response_wave[-1], np.inf), support[1]])
+                        response_wave = np.r_[response_wave, right]
+                        transmission = np.r_[transmission, np.zeros_like(right)]
                 if response_wave[0] > support[0] or response_wave[-1] < support[1]:
                     raise ValueError('Response {} does not cover required {} LSF support.'.format(name, grism))
                 curves[name] = (response_wave, transmission)
@@ -183,7 +211,14 @@ class SpectraMixin:
                 return self._additional_lsf_sigma(wavelengths, redshift[i], grism, warn=False)
             sigma = sigma_at if self.config['template_lsf']['mode'] == 'resolving_power' else float(
                 self._additional_lsf_sigma(new_wave[0], redshift[i], grism, warn=False))
-            # Fixed input/output geometry is independent of out-of-band padding.
+            # v1.0 accumulated on separate meshes. Preserve its exact rounding.
+            if responses is not None and self.config.get('constants_standard') != 'legacy':
+                new_flux[i], weighted = convolve_to_bins_multi(
+                    observed_wave, highres_flux[i], new_wave, sigma,
+                    responses=curves, max_sigma=target_sigma)
+                for name, values in weighted.items():
+                    folded[name][i] = values
+                continue
             new_flux[i], _ = convolve_to_bins(
                 observed_wave, highres_flux[i], new_wave, sigma,
                 max_sigma=target_sigma)
@@ -195,7 +230,7 @@ class SpectraMixin:
         return result if responses is None else result + (folded,)
 
     @staticmethod
-    def response_electron_rate(wave, response_fnu_cgs):
+    def response_electron_rate(wave, response_fnu_cgs, *, constants_standard='legacy'):
         """Convert folded bin fnu to e-/s/cm**2, before morphology/exposure.
 
         response_fnu_cgs has final axis matching wave and already includes
@@ -207,7 +242,7 @@ class SpectraMixin:
         flux = np.asarray(response_fnu_cgs, dtype=float)
         if flux.ndim < 1 or flux.shape[-1] != wave.size:
             raise ValueError('Response-folded fnu must have a final axis matching wave.')
-        return flux * np.diff(edges) / (h * wave)
+        return flux * np.diff(edges) / (planck(constants_standard) * wave)
 
     def varsmooth(self, x, y, sig_x, xout=None, oversample=1):
         """Compatibility wrapper for independently defined Gaussian smoothing.

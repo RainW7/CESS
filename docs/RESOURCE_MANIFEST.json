@@ -81,5 +81,15 @@
     }
   },
   "configuration_updated_on": "2026-10-28",
-  "configuration_revision": "20261027-D5"
+  "configuration_revision": "20261027-D5",
+  "preset_files": {
+    "csst_1d_v11.json": {
+      "bytes": 8567,
+      "sha256": "c2b14d3d266dac964e6f70cf4cee0fe1f2aa0ae8679c06e8ca89cc39eb007b93"
+    },
+    "basic_file/sersic_mge_1d_v11.npz": {
+      "bytes": 42488,
+      "sha256": "b306c3e972d56fff0c2c7508b7bb5494ce057252a606e52d5598fb0bce583d2d"
+    }
+  }
 }

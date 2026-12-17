@@ -2010,9 +2010,10 @@ class SpectrumTab(ttk.Frame):
             ("叠加 _0th 诊断代理（虚线）", self.opt_0th),
             ("纵向对数坐标", self.opt_logy),
         ):
-            ttk.Checkbutton(opt, text=text, variable=var, command=self.schedule_redraw).pack(
-                anchor="w"
-            )
+            check = ttk.Checkbutton(opt, text=text, variable=var, command=self.schedule_redraw)
+            check.pack(anchor="w")
+            if var is self.opt_0th:
+                self.zero_proxy_check = check
 
         # --- 源信息 ---
         info_box = ttk.LabelFrame(left, text="源信息", padding=6)
@@ -2123,6 +2124,10 @@ class SpectrumTab(ttk.Frame):
             return
         self._syncing = True
         try:
+            proxy = any(f"{model.band_root(b)}/flux_elec_0th" in model.h5 for b in BANDS)
+            self.zero_proxy_check.configure(state="normal" if proxy else "disabled")
+            if not proxy:
+                self.opt_0th.set(False)
             self.row_spin.configure(from_=0, to=max(0, model.nsrc - 1))
             self.row_scale.configure(from_=0, to=max(0, model.nsrc - 1))
             try:
@@ -2608,11 +2613,15 @@ class SpectrumTab(ttk.Frame):
         if "catalog/spectral_extraction/valid" in model.h5:
             try:
                 valid = bool(model.h5["catalog/spectral_extraction/valid"][row])
-                fraction = float(model.h5["catalog/spectral_extraction/source_fraction"][row])
-                pixels = float(model.h5["catalog/spectral_extraction/spatial_pixels"][row])
-                lines.append(
-                    f"光谱提取  valid={valid}  fraction={fraction:.3f}  pixels={pixels:.2f}"
-                )
+                extraction = model.h5["catalog/spectral_extraction"]
+                bands = decode(extraction.attrs.get("band_order", "")).split(",")
+                for i, band in enumerate(bands):
+                    index = (row, i) if band else row
+                    fraction = float(extraction["source_fraction"][index])
+                    pixels = float(extraction["spatial_pixels"][index])
+                    lines.append(
+                        f"光谱提取 {band} valid={valid}  fraction={fraction:.3f}  pixels={pixels:.2f}"
+                    )
             except Exception:
                 pass
 

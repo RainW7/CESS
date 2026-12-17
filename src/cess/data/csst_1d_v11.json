@@ -1,0 +1,231 @@
+{
+    "input_path": "CESS_input/",
+    "output_path": "CESS_output/",
+    "el_input_path": "CESS_input/EL_input/",
+    "el_output_path": "CESS_output/EL_output/",
+    "bkg_spec_path": "../slitless2d/data/csst_msc_sim_v3/sky_emiss_hubble_50_50_A.dat",
+    "gems_path": "basic_file/gems_cat.fits",
+    "widthlib_pkl": "basic_file/widthlib_20x20x10x10.pkl",
+    "heightlib_pkl": "basic_file/heightlib_20x20x10x10.pkl",
+    "gutp_path": "../slitless2d/data/csst_msc_sim_v3/sls_conf/GU1.Throughput.1st.fits",
+    "gvtp_path": "../slitless2d/data/csst_msc_sim_v3/sls_conf/GV1.Throughput.1st.fits",
+    "gitp_path": "../slitless2d/data/csst_msc_sim_v3/sls_conf/GI1.Throughput.1st.fits",
+    "gutp0_path": "../slitless2d/data/csst_msc_sim_v3/sls_conf/GU1.Throughput.0st.fits",
+    "gvtp0_path": "../slitless2d/data/csst_msc_sim_v3/sls_conf/GV1.Throughput.0st.fits",
+    "gitp0_path": "../slitless2d/data/csst_msc_sim_v3/sls_conf/GI1.Throughput.0st.fits",
+    "nuvtp_path": "csst_phot_tp/csst_phot.nuv.fits",
+    "utp_path": "csst_phot_tp/csst_phot.u.fits",
+    "gtp_path": "csst_phot_tp/csst_phot.g.fits",
+    "rtp_path": "csst_phot_tp/csst_phot.r.fits",
+    "itp_path": "csst_phot_tp/csst_phot.i.fits",
+    "ztp_path": "csst_phot_tp/csst_phot.z.fits",
+    "ytp_path": "csst_phot_tp/csst_phot.y.fits",
+    "radi": 100,
+    "expt": 150,
+    "expnum": 4,
+    "arcsecperpix": 0.074,
+    "spectral_extraction": {
+        "mode": "mge_optimal",
+        "lsf_convention": "point_source",
+        "re_kind": "major",
+        "target_strip_fraction": 0.95,
+        "min_spatial_pixels": 5,
+        "max_spatial_pixels": 81,
+        "target_kernel_fraction": 0.995,
+        "min_kernel_radius": 4,
+        "max_kernel_radius": 64
+    },
+    "dc_value": 0.02,
+    "read_noise": 4.5,
+    "background_mode": "fixed_template",
+    "simulate_zero_order_1d_spectra": false,
+    "constants_standard": "codata2018",
+    "background_solar_elongation_deg": 90.0,
+    "input_schema": "auto",
+    "background_scale": 1.0,
+    "background_v_mag": 22.31,
+    "template_lsf": {
+        "mode": "resolving_power",
+        "value": 300.0
+    },
+    "template_lsf_broader_policy": "preserve",
+    "template_lsf_nominal_evidence": {
+        "resolving_power": 300.0,
+        "catalogue_identity": "user_confirmed_2026-10-20",
+        "catalogue_prefixes": [
+            "seedcat2_0420_1066_MzLS",
+            "seedcat2_0420_1204_MzLS",
+            "seedcat2_0420_469_MzLS"
+        ],
+        "source": "https://arxiv.org/html/2602.19451#S2.SS2",
+        "lsf_shape": "unverified; Gaussian matching remains an explicit approximation",
+        "scope": "nominal resolution of the listed input catalogues; does not set the template_lsf operator"
+    },
+    "photometry_exposures": {
+        "nuv": 4,
+        "u": 2,
+        "g": 2,
+        "r": 2,
+        "i": 2,
+        "z": 2,
+        "y": 4
+    },
+    "zero_order_exposures": {
+        "GU": 4,
+        "GV": 4,
+        "GI": 4
+    },
+    "photometry_aperture_fraction": 0.8,
+    "photometry_aperture_radius_re": 15.0,
+    "photometry_systematic_mag": 0.02,
+    "photometry_detection_snr": 5.0,
+    "gu_Res": 287,
+    "gu_dlambda": 11.742160278745645,
+    "gu_ree80": 0.17,
+    "gv_Res": 232,
+    "gv_dlambda": 22.629310344827587,
+    "gv_ree80": 0.19,
+    "gi_Res": 207,
+    "gi_dlambda": 39.130434782608695,
+    "gi_ree80": 0.19,
+    "gu_start_wl": 2550,
+    "gu_end_wl": 4100,
+    "gu_min_wl": 2550,
+    "gu_max_wl": 4100,
+    "gv_start_wl": 4000,
+    "gv_end_wl": 6400,
+    "gv_min_wl": 4000,
+    "gv_max_wl": 6400,
+    "gi_start_wl": 6200,
+    "gi_end_wl": 10000,
+    "gi_min_wl": 6200,
+    "gi_max_wl": 10000,
+    "INITIAL INDEX OF EL DETECTION IN GU BAND": " ",
+    "gu_init_idx": 0,
+    "END INDEX OF EL DETECTION IN GU BAND": " ",
+    "gu_end_idx": 374,
+    "INITIAL INDEX OF EL DETECTION IN GV BAND": " ",
+    "gv_init_idx": 0,
+    "END INDEX OF EL DETECTION IN GV BAND": " ",
+    "gv_end_idx": 413,
+    "INITIAL INDEX OF EL DETECTION IN GI BAND": " ",
+    "gi_init_idx": 0,
+    "END INDEX OF EL DETECTION IN GI BAND": " ",
+    "gi_end_idx": 413,
+    "EL DETECTION THRESHOLD IN NOISY SPECTRA": " ",
+    "noisy_el_detect_th": 1.5,
+    "EL DETECTION THRESHOLD IN INTRINSIC SPECTRA": " ",
+    "intri_el_detect_th": 1.2,
+    "EL CENTER WAVELENGTH DIFFERENCE BETWEEN INTRINSIC AND NOISY SPECTRA": " ",
+    "el_detect_success_th": 50,
+    "line_measurement": {
+        "line_width_pixels": {
+            "GV": 40,
+            "GI": 40
+        },
+        "sideband_width_pixels": 20,
+        "sideband_gap_pixels": 0
+    },
+    "ASSUMED EL WIDTH IN GV BAND (IN INDEX)": " ",
+    "gv_elwidth": 40,
+    "ASSUMED EL WIDTH IN GI BAND (IN INDEX)": " ",
+    "gi_elwidth": 30,
+    "instrument_lsf": {
+        "mode": "central_resolving_power",
+        "wavelength_law": "constant_fwhm"
+    },
+    "spectral_sampling": {
+        "mode": "constant_dispersion"
+    },
+    "spectral_window": {
+        "mode": "bandpass"
+    },
+    "instrument_reference": {
+        "identifier": "csst_msc_sim v3.0",
+        "sampling_reference": "Chip median absolute DLDP_A_1 in Angstrom/pixel, adjusted to fit uniform band edges",
+        "lsf_reference": "arXiv:2511.06917v2 central resolving power, constant Gaussian FWHM",
+        "response": "Chip 1 throughput, five diffuse sky orders"
+    },
+    "template_lsf_assumption": {
+        "status": "user-adopted approximation on 2026-10-27",
+        "definition": "Gaussian upstream template smoothing with constant resolving power 300",
+        "scope": "intended BayeSED production inputs; not measured LSF shape or automatic input-resolution detection",
+        "limitation": "Overbroad template regions retain their original width and do not attain the narrower instrumental target"
+    },
+    "gu_central_wl": 3370,
+    "gv_central_wl": 5250,
+    "gi_central_wl": 8100,
+    "response_clip_negative": true,
+    "morphology_edge_padding": true,
+    "sky_estimation_n_pixels": null,
+    "min_calibration_throughput": 0.001,
+    "photometry_aperture_model": "kron_elliptical",
+    "photometry_kron_factor": 2.5,
+    "photometry_psf_factor": 2.5,
+    "photometry_psf_ree80_arcsec": {
+        "nuv": 0.15,
+        "u": 0.15,
+        "g": 0.15,
+        "r": 0.15,
+        "i": 0.15,
+        "z": 0.15,
+        "y": 0.15,
+        "GU": 0.17,
+        "GV": 0.19,
+        "GI": 0.19
+    },
+    "zero_order_sky_mode": "full_detector",
+    "gu_sky_order_paths": [
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GU1.Throughput.0st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GU1.Throughput.1st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GU1.Throughput.2st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GU1.Throughput.-1st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GU1.Throughput.-2st.fits"
+    ],
+    "gu_dispersion_aa_per_pix": 4.145,
+    "gv_sky_order_paths": [
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GV1.Throughput.0st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GV1.Throughput.1st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GV1.Throughput.2st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GV1.Throughput.-1st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GV1.Throughput.-2st.fits"
+    ],
+    "gv_dispersion_aa_per_pix": 5.823,
+    "gi_sky_order_paths": [
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GI1.Throughput.0st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GI1.Throughput.1st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GI1.Throughput.2st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GI1.Throughput.-1st.fits",
+        "../slitless2d/data/csst_msc_sim_v3/sls_conf/GI1.Throughput.-2st.fits"
+    ],
+    "gi_dispersion_aa_per_pix": 9.216,
+    "line_detection_model": "matched_filter_snr",
+    "line_bands": [
+        "GU",
+        "GV",
+        "GI"
+    ],
+    "line_detection": {
+        "noisy_snr_threshold": 5.0,
+        "intrinsic_snr_threshold": 3.0,
+        "continuum_degree": 3,
+        "clip_sigma_upper": 2.5,
+        "clip_sigma_lower": 3.5,
+        "clip_iterations": 4,
+        "min_separation_fwhm": 1.2,
+        "match_tolerance_fwhm": 1.5,
+        "forced_catalog": true
+    },
+    "morphology_sampling_model": "vdw14_physical",
+    "cosmology": {
+        "H0": 67.4,
+        "Om0": 0.315
+    },
+    "use_catalog_morphology": true,
+    "band_mask_policy": "per_band",
+    "wce_model": {
+        "mode": "wavelength_shift",
+        "zero_point_sigma_pix": 0.2,
+        "scale_error_sigma": 0.0005
+    }
+}

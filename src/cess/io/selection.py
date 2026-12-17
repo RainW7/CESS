@@ -76,7 +76,7 @@ class SourceSelection(Mapping):
     Only declared source-axis datasets are sliced; shared wavelengths and
     parameter names are never inferred from their coincidentally matching size.
     """
-    def __init__(self, handle, source_start=0, source_stop=None, _root=None):
+    def __init__(self, handle, source_start=0, source_stop=None, _root=None, *, ids=None):
         if _root is None:
             if callable(getattr(handle, 'legacy_view', None)):
                 handle = handle.legacy_view()
@@ -91,7 +91,7 @@ class SourceSelection(Mapping):
             self.root = _root
             return
         self.root = self
-        self.total_sources = len(handle['ID'])
+        self.total_sources = len(handle['ID'] if ids is None else ids)
         source_stop = self.total_sources if source_stop is None else source_stop
         if (isinstance(source_start, (bool, np.bool_)) or isinstance(source_stop, (bool, np.bool_)) or
                 not isinstance(source_start, (int, np.integer)) or
@@ -101,6 +101,7 @@ class SourceSelection(Mapping):
         self.selection = slice(int(source_start), int(source_stop))
         self.source_rows = np.arange(source_start, source_stop, dtype=np.int64)
         self._cache = {}
+        self._ids = None if ids is None else ids[self.selection]
 
     @staticmethod
     def _source_axis(name):
@@ -110,7 +111,8 @@ class SourceSelection(Mapping):
         if not parts or parts[0] == 'lines':
             return False
         if len(parts) == 1:
-            return parts[0] in ('ID', 'parameters', 'parameters_desi',
+            return parts[0] in ('spectral_redshift', 'TYPE', 'SHAPE_R', 'SHAPE_E1', 'SHAPE_E2',
+                                'SERSIC', 'sfr', 'SFR', 'log_sfr', 'LOG_SFR', 'ID', 'parameters', 'parameters_desi',
                                 'parameters_grism', 'parameters_phot', 'zero_order_phot',
                                 'parameters_elg', 'data_mask', 'input_quality_flags',
                                 'input_row_indices', 'parent_row_indices')
@@ -126,10 +128,12 @@ class SourceSelection(Mapping):
                                        'source_electron_rate_pre_morph',
                                        'sky_rate_e_s_pixel', 'detector_model_mask',
                                        'calibration_support_mask')) or
-                 parts[-1] in ('snr', 'snr_0th', 'snr_wce', 'spec_mask',
+                 parts[-1] in ('band_valid_mask', 'line_fwhm_aa', 'snr', 'snr_0th', 'snr_wce', 'spec_mask',
                                'spec_mask_0th', 'snr_mask', 'snr_mask_0th')))
 
     def __getitem__(self, key):
+        if self is self.root and key == 'ID' and self._ids is not None:
+            return self._ids
         value = self.handle[key]
         if isinstance(value, h5py.Group) or (isinstance(value, Mapping) and not hasattr(value, 'dtype')):
             return SourceSelection(value, _root=self.root)

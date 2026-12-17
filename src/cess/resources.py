@@ -37,3 +37,12 @@ def default_config_path():
 def calibration_files():
     """Return the 17 bundled default-calibration Paths, without loading them."""
     return tuple(resource_path(name) for name in CALIBRATION_PATHS)
+
+
+def preset_config_path(name):
+    """Locate a named configuration without parsing it or inspecting the disk."""
+    if name == 'legacy_v10':
+        return default_config_path()
+    if name == 'csst_1d_v11':
+        return resource_path('csst_1d_v11.json')
+    raise ValueError(f'Unknown CESS preset: {name!r}')

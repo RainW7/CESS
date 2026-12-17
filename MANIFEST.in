@@ -17,6 +17,8 @@ include README.md README_zh-CN.md CHANGELOG.md CHANGELOG_zh-CN.md
 include LICENSE RESOURCE_NOTICE.md RESOURCE_NOTICE_zh-CN.md
 recursive-include src/cess *.py
 include src/cess/data/emulator_parameters.json
+include src/cess/data/csst_1d_v11.json
+include src/cess/data/basic_file/sersic_mge_1d_v11.npz
 recursive-include src/cess/data/basic_file *.fits *.pkl
 recursive-include src/cess/data/csst_sls_tp *.fits
 recursive-include src/cess/data/csst_phot_tp *.fits

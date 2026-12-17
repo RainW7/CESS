@@ -106,6 +106,36 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
              simulation_filename(hdf5filename, f, prefix='elg_info')))
         print('Start detecting emission lines of {0}:\n'.format(hdf5filename))
 
+        def finish(file):
+            file.create_dataset('parent_row_indices', data=source_rows)
+            file.create_dataset('input_row_indices', data=catalog_rows)
+            file['parent_row_indices'].attrs['definition'] = 'row index into the immediate input product'
+            file['input_row_indices'].attrs['definition'] = 'original catalogue row, inherited from parent when available'
+            if 'input_quality_flags' in f:
+                inherited = f['input_quality_flags']
+                quality = file.create_dataset('input_quality_flags', data=inherited[:], dtype=inherited.dtype)
+                for name in inherited.attrs:
+                    attr = inherited.attrs.get_id(name)
+                    quality.attrs.create(name, inherited.attrs[name], dtype=attr.dtype, shape=attr.shape)
+            record_runner_provenance(file, context.config, {
+                'apply_morphology_effect': False,
+                'apply_wavelength_calibration_error': False,
+                'apply_photometric': False, 'apply_el_detect': True}, source=f,
+                seed=seed, input_sha256=input_identity, input_path=str(input_file),
+                source_start=f.selection.start, source_stop=f.selection.stop)
+            finalize_product(file, output_layout)
+
+        if parameters.get('line_detection_model') == 'matched_filter_snr':
+            from cess.pipeline.support import write_matched_catalogs
+            with atomic_hdf5(destination) as file:
+                file.create_dataset('ID', data=f['ID'][:], dtype=f['ID'].dtype)
+                flags = write_matched_catalogs(file, f, emulator, parameters,
+                                               context.operations, postprocess=True)
+                table = file.create_dataset('parameters_elg', data=np.column_stack(list(flags.values())))
+                table.attrs['name'] = [band.lower()+'_el_flag' for band in flags]
+                finish(file)
+            return str(destination)
+
         # Initialize lists
         gv_noisy_lines = []
         gv_intrinsic_lines = []
@@ -247,23 +277,7 @@ def simulate_file(input_path, hdf5filename, output_dir=None, config=None, option
                     write_line_measurements(group, emulator, wce_noisy_lines[band], intrinsic_lines,
                         parameters, source_group=f[band], suffix='_wce')
 
-            file.create_dataset('parent_row_indices', data=source_rows)
-            file.create_dataset('input_row_indices', data=catalog_rows)
-            file['parent_row_indices'].attrs['definition'] = 'row index into the immediate input product'
-            file['input_row_indices'].attrs['definition'] = 'original catalogue row, inherited from parent when available'
-            if 'input_quality_flags' in f:
-                inherited = f['input_quality_flags']
-                quality = file.create_dataset('input_quality_flags', data=inherited[:], dtype=inherited.dtype)
-                for name in inherited.attrs:
-                    attr = inherited.attrs.get_id(name)
-                    quality.attrs.create(name, inherited.attrs[name], dtype=attr.dtype, shape=attr.shape)
-            record_runner_provenance(file, context.config, {
-                'apply_morphology_effect': False,
-                'apply_wavelength_calibration_error': False,
-                'apply_photometric': False, 'apply_el_detect': True}, source=f,
-                seed=seed, input_sha256=input_identity, input_path=str(input_file),
-                source_start=f.selection.start, source_stop=f.selection.stop)
-            finalize_product(file, output_layout)
+            finish(file)
 
         toc = time.perf_counter()
         print(f"Finished, total time costs {toc - tic:0.4f} seconds for "+hdf5filename)

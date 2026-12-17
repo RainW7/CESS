@@ -173,7 +173,8 @@ class LineDetectionMixin:
         Source IDs remain zero-based input row indices; wavelengths are Angstrom
         and peak indices retain the caller's cropped-spectrum coordinates. Truth
         includes every intrinsic emission source, even when noisy has no peaks.
-        Matching maximizes the number of pairs within threshold, then minimizes
+        Threshold may be scalar or one per source. Matching maximizes
+        the number of pairs within threshold, then minimizes
         their total absolute wavelength separation (Hungarian assignment).
 
         The two legacy return tables have stable 1-D rank and structured dtype,
@@ -186,8 +187,9 @@ class LineDetectionMixin:
         """
         if len(noisy) != len(intri):
             raise ValueError('noisy and intri must contain the same source rows.')
-        if not np.isfinite(threshold) or threshold < 0:
+        if not np.isfinite(threshold).all() or np.any(np.asarray(threshold) < 0):
             raise ValueError('threshold must be finite and nonnegative, in Angstrom.')
+        thresholds = np.broadcast_to(threshold, (len(noisy),))
         def table_dtype(number_name):
             return np.dtype([('id', np.int64), ('wave', object), ('idx', object),
                              (number_name, np.int64)])
@@ -199,6 +201,7 @@ class LineDetectionMixin:
         truth_records, matched_records = [], []
         candidate_records, missed_records, false_records, pair_records = [], [], [], []
         for source_id, (noisy_lines, intrinsic_lines) in enumerate(zip(noisy, intri)):
+            threshold = thresholds[source_id]
             nw, ni, nr = self._emission_peaks(noisy_lines)
             tw, ti, tr = self._emission_peaks(intrinsic_lines)
             if len(tw):

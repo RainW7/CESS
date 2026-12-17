@@ -23,6 +23,8 @@ SRC = ROOT / 'src'
 sys.path.insert(0, str(SRC))
 from cess import __version__ as PACKAGE_VERSION
 
+PRESET_FILES = {'csst_1d_v11.json', 'basic_file/sersic_mge_1d_v11.npz'}
+
 ENTRYPOINTS = {
     'cess': 'cess.cli.main:main',
     'cess-profile-library': 'cess.morphology.profile_generator:main',
@@ -83,10 +85,12 @@ def test_exact_packaged_default_resource_closure():
     from cess.resources import DATA_ROOT, CALIBRATION_PATHS, calibration_files, default_config_path
     assert len(calibration_files()) == len(set(CALIBRATION_PATHS)) == 17
     expected = set(CALIBRATION_PATHS) | {'emulator_parameters.json'}
-    assert {str(path.relative_to(DATA_ROOT)) for path in DATA_ROOT.rglob('*') if path.is_file()} == expected
-    inventory = json.loads((ROOT / 'docs/RESOURCE_MANIFEST.json').read_text())['files']
-    assert set(inventory) == expected
-    for name in sorted(expected):
+    assert {str(path.relative_to(DATA_ROOT)) for path in DATA_ROOT.rglob('*') if path.is_file()} == expected | PRESET_FILES
+    manifest = json.loads((ROOT / 'docs/RESOURCE_MANIFEST.json').read_text())
+    assert set(manifest['files']) == expected
+    assert set(manifest['preset_files']) == PRESET_FILES
+    inventory = manifest['files'] | manifest['preset_files']
+    for name in sorted(inventory):
         assert digest(DATA_ROOT / name) == inventory[name]['sha256']
         assert (DATA_ROOT / name).stat().st_size == inventory[name]['bytes']
 
@@ -276,6 +280,7 @@ def test_wheel_contains_all_default_resources_and_entrypoints(built_wheel):
     with zipfile.ZipFile(str(wheel)) as archive:
         entries = set(archive.namelist())
         resources = {'cess/data/' + name for name in CALIBRATION_PATHS} | {'cess/data/emulator_parameters.json'}
+        resources.update('cess/data/' + name for name in PRESET_FILES)
         assert {name for name in entries if name.startswith('cess/data/')} == resources
         for name in sorted(resources):
             digestor = hashlib.sha256()

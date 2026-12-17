@@ -12,7 +12,8 @@ import math
 from numbers import Integral, Real
 import os
 from pathlib import Path
-from cess.resources import default_config_path
+from cess.config import ADAPTIVE_MODES
+from cess.resources import default_config_path, preset_config_path
 from cess.instrument.spectral import normalise_spectral_configuration
 
 
@@ -42,6 +43,111 @@ def _number(config, name, minimum=0., strictly_positive=False, integer=False):
     if integer and int(value) != value:
         raise ValueError('{} must be an integer.'.format(name))
     config[name] = int(value) if integer else float(value)
+
+
+def _adaptive_extraction(model):
+    required = {'mode', 'lsf_convention', 're_kind', 'target_strip_fraction',
+                'min_spatial_pixels', 'max_spatial_pixels', 'min_kernel_radius', 'max_kernel_radius'}
+    if not required <= model.keys() or model.keys() - required - {'target_kernel_fraction'}:
+        raise ValueError('Adaptive spectral_extraction requires ' + ', '.join(sorted(required)))
+    if model['lsf_convention'] not in ('point_source', 'pre_psf'):
+        raise ValueError('Invalid spectral_extraction.lsf_convention')
+    if model['re_kind'] not in ('major', 'circularized'):
+        raise ValueError('Invalid spectral_extraction.re_kind')
+    model.setdefault('target_kernel_fraction', .995)
+    for key in ('target_strip_fraction', 'target_kernel_fraction'):
+        _number(model, key, strictly_positive=True)
+        if model[key] >= 1:
+            raise ValueError(key + ' must be in (0, 1)')
+    for field, low, high in (('spatial_pixels', 1, 1001), ('kernel_radius', 0, 1024)):
+        for key in ('min_' + field, 'max_' + field):
+            if not isinstance(model[key], Integral):
+                raise ValueError(key + ' must be an integer')
+            _number(model, key, minimum=low, integer=True)
+        lower = model['min_' + field]
+        if field == 'spatial_pixels':
+            lower |= 1
+        if not lower <= model['max_' + field] <= high:
+            raise ValueError('Invalid adaptive limits for ' + field)
+
+
+def _validate_optional_models(config, bands):
+    for key in ('morphology_edge_padding', 'response_clip_negative'):
+        if key in config and not isinstance(config[key], bool):
+            raise ValueError(key + ' must be boolean')
+    if config.get('sky_estimation_n_pixels') is not None:
+        _number(config, 'sky_estimation_n_pixels', strictly_positive=True)
+    if 'min_calibration_throughput' in config:
+        _number(config, 'min_calibration_throughput')
+        if config['min_calibration_throughput'] > 1:
+            raise ValueError('min_calibration_throughput must be <= 1')
+    if config.get('zero_order_sky_mode', 'legacy_0th_only') not in ('legacy_0th_only', 'full_detector'):
+        raise ValueError('Invalid zero_order_sky_mode')
+    model = config.get('photometry_aperture_model', 'legacy_fixed')
+    if model not in ('legacy_fixed', 'kron_elliptical'):
+        raise ValueError('Invalid photometry_aperture_model')
+    for key in ('photometry_kron_factor', 'photometry_psf_factor'):
+        if model == 'kron_elliptical' or key in config:
+            config.setdefault(key, 2.5)
+            _number(config, key, strictly_positive=True)
+    key = 'photometry_psf_ree80_arcsec'
+    if model == 'kron_elliptical' or key in config:
+        if not isinstance(config.get(key), Mapping) or set(config[key]) != bands:
+            raise ValueError(key + ' requires all imaging and grism bands')
+        config[key] = dict(config[key])
+        for band in bands:
+            _number(config[key], band, strictly_positive=True)
+
+
+def _validate_phase_b(config):
+    for key, choices in (
+            ('line_detection_model', ('legacy_ratio', 'matched_filter_snr')),
+            ('morphology_sampling_model', ('legacy_gems', 'vdw14_physical')),
+            ('band_mask_policy', ('all_bands', 'per_band'))):
+        if config.setdefault(key, choices[0]) not in choices:
+            raise ValueError(f'{key} must be one of {choices}')
+    bands = config.setdefault('line_bands', ['GV', 'GI'])
+    if (not isinstance(bands, list) or not bands or any(b not in ('GU', 'GV', 'GI') for b in bands)
+            or len(set(bands)) != len(bands)):
+        raise ValueError('line_bands must list unique GU/GV/GI bands')
+    if not isinstance(config.setdefault('use_catalog_morphology', False), bool):
+        raise ValueError('use_catalog_morphology must be boolean')
+
+    def options(name, defaults):
+        supplied = config.get(name, {})
+        if not isinstance(supplied, Mapping) or set(supplied) - defaults.keys():
+            raise ValueError(f'Invalid {name} mapping')
+        config[name] = {**defaults, **supplied}
+        return config[name]
+
+    if config['line_detection_model'] == 'matched_filter_snr':
+        design = options('line_detection', dict(
+            noisy_snr_threshold=5., intrinsic_snr_threshold=3., continuum_degree=3,
+            clip_sigma_upper=2.5, clip_sigma_lower=3.5, clip_iterations=4,
+            min_separation_fwhm=1.2, match_tolerance_fwhm=1.5, forced_catalog=True))
+        if not isinstance(design['forced_catalog'], bool):
+            raise ValueError('forced_catalog must be boolean')
+        for key in design.keys() - {'forced_catalog'}:
+            integer = key in ('clip_iterations', 'continuum_degree')
+            _number(design, key, integer=integer, strictly_positive=not integer)
+    elif bands != ['GV', 'GI']:
+        raise ValueError('legacy_ratio uses line_bands GV, GI')
+    physical = config['morphology_sampling_model'] == 'vdw14_physical'
+    if physical or 'cosmology' in config:
+        cosmo = options('cosmology', dict(H0=67.4, Om0=.315) if physical else dict(H0=70., Om0=.3))
+        for key in cosmo:
+            _number(cosmo, key, strictly_positive=True)
+        if cosmo['Om0'] > 1.:
+            raise ValueError('cosmology.Om0 must be <= 1')
+    model = options('wce_model', dict(mode='legacy_resample', zero_point_sigma_pix=.2,
+                                      scale_error_sigma=.0005))
+    if model['mode'] == 'legacy_resample':
+        config['wce_model'] = dict(mode='legacy_resample')
+    elif model['mode'] == 'wavelength_shift':
+        for key in ('zero_point_sigma_pix', 'scale_error_sigma'):
+            _number(model, key)
+    else:
+        raise ValueError('Unknown wce_model.mode')
 
 
 def validate_config(mapping, base_dir=None):
@@ -94,8 +200,18 @@ def validate_config(mapping, base_dir=None):
     config.setdefault('read_noise', 5.)
     _number(config, 'read_noise')
     config.setdefault('background_mode', 'fixed_template')
-    if config['background_mode'] not in ('fixed_template', 'legacy_radec'):
-        raise ValueError('background_mode must be fixed_template or legacy_radec.')
+    if config['background_mode'] not in ('fixed_template', 'legacy_radec', 'ecliptic_zodiacal'):
+        raise ValueError('background_mode must be fixed_template, legacy_radec or ecliptic_zodiacal.')
+    config.setdefault('background_solar_elongation_deg', 90.)
+    _number(config, 'background_solar_elongation_deg', minimum=55.)
+    if config['background_solar_elongation_deg'] > 180.:
+        raise ValueError('background_solar_elongation_deg must be <= 180')
+    if config.setdefault('constants_standard', 'legacy') not in ('legacy', 'codata2018'):
+        raise ValueError('Invalid constants_standard')
+    if not isinstance(config.setdefault('simulate_zero_order_1d_spectra', True), bool):
+        raise ValueError('simulate_zero_order_1d_spectra must be boolean')
+    from cess.io.catalog_adapter import validate_schema
+    config['input_schema'] = validate_schema(config.get('input_schema', 'auto'))
     config.setdefault('background_scale', 1.)
     _number(config, 'background_scale')
     config.setdefault('background_v_mag', 22.1)
@@ -142,36 +258,46 @@ def validate_config(mapping, base_dir=None):
         _number(config, name, strictly_positive=name != 'photometry_systematic_mag')
     if config['photometry_aperture_fraction'] > 1:
         raise ValueError('photometry_aperture_fraction must not exceed 1.')
-    line_design = config.setdefault('line_measurement', {
-        'line_width_pixels': {'GV': 40, 'GI': 40},
-        'sideband_width_pixels': 20, 'sideband_gap_pixels': 0})
-    line_keys = {'line_width_pixels', 'sideband_width_pixels', 'sideband_gap_pixels'}
-    if not isinstance(line_design, Mapping) or set(line_design) != line_keys:
-        raise ValueError('line_measurement requires line_width_pixels, '
-                         'sideband_width_pixels and sideband_gap_pixels.')
-    line_design = deepcopy(dict(line_design))
-    widths = line_design['line_width_pixels']
-    if not isinstance(widths, Mapping) or set(widths) != {'GV', 'GI'}:
-        raise ValueError('line_measurement.line_width_pixels requires GV and GI.')
-    widths = dict(widths)
-    for band in ('GV', 'GI'):
-        _number(widths, band, minimum=1, integer=True)
-    line_design['line_width_pixels'] = widths
-    _number(line_design, 'sideband_width_pixels', minimum=2, integer=True)
-    _number(line_design, 'sideband_gap_pixels', integer=True)
-    config['line_measurement'] = line_design
+    _validate_optional_models(config, set(designs['photometry_exposures']) | set(designs['zero_order_exposures']))
+    _validate_phase_b(config)
+    if config['line_detection_model'] == 'legacy_ratio':
+        line_design = config.setdefault('line_measurement', {
+            'line_width_pixels': {'GV': 40, 'GI': 40},
+            'sideband_width_pixels': 20, 'sideband_gap_pixels': 0})
+        line_keys = {'line_width_pixels', 'sideband_width_pixels', 'sideband_gap_pixels'}
+        if not isinstance(line_design, Mapping) or set(line_design) != line_keys:
+            raise ValueError('line_measurement requires line_width_pixels, '
+                             'sideband_width_pixels and sideband_gap_pixels.')
+        line_design = deepcopy(dict(line_design))
+        widths = line_design['line_width_pixels']
+        if not isinstance(widths, Mapping) or set(widths) != {'GV', 'GI'}:
+            raise ValueError('line_measurement.line_width_pixels requires GV and GI.')
+        widths = dict(widths)
+        for band in ('GV', 'GI'):
+            _number(widths, band, minimum=1, integer=True)
+        line_design['line_width_pixels'] = widths
+        _number(line_design, 'sideband_width_pixels', minimum=2, integer=True)
+        _number(line_design, 'sideband_gap_pixels', integer=True)
+        config['line_measurement'] = line_design
     extraction = config.setdefault('spectral_extraction', {'mode': 'legacy_full'})
     if not isinstance(extraction, Mapping):
         raise ValueError('spectral_extraction must be a mapping with an explicit mode.')
     extraction = dict(extraction)
     extraction_mode = extraction.get('mode')
-    if not isinstance(extraction_mode, str) or extraction_mode not in ('legacy_full', 'explicit', 'mge_strip'):
-        raise ValueError('spectral_extraction.mode must be legacy_full, explicit or mge_strip.')
+    if not isinstance(extraction_mode, str) or extraction_mode not in ('legacy_full', 'explicit', 'mge_strip') + ADAPTIVE_MODES:
+        raise ValueError('spectral_extraction.mode must be legacy_full, explicit, mge_strip, mge_optimal or mge_adaptive_boxcar.')
     extraction_keys = ({'mode'} if extraction_mode == 'legacy_full' else
                        {'mode', 'spatial_pixels', 'kernel_radius_pixels', 'lsf_convention'}
                        if extraction_mode == 'mge_strip' else
                        {'mode', 'source_fraction', 'spatial_pixels'})
-    if set(extraction) != extraction_keys:
+    if extraction_mode in ADAPTIVE_MODES:
+        _adaptive_extraction(extraction)
+        if 'profile_library_manifest_path' in config:
+            raise ValueError('Adaptive extraction uses the bundled MGE basis')
+        for band in ('gu', 'gv', 'gi'):
+            if band + '_ree80' not in config:
+                raise ValueError('Missing ' + band + '_ree80')
+    elif set(extraction) != extraction_keys:
         raise ValueError('spectral_extraction mode {} requires exactly: {}'.format(
             extraction_mode, ', '.join(sorted(extraction_keys))))
     if extraction_mode == 'explicit':
@@ -221,7 +347,11 @@ def validate_config(mapping, base_dir=None):
         if name in config:
             _number(config, name, minimum=1, integer=True)
     for name, value in list(config.items()):
-        if not name.startswith('_') and (name.endswith('_path') or name.endswith('_pkl')):
+        if name.endswith('_sky_order_paths'):
+            if not isinstance(value, list) or not value:
+                raise ValueError(name + ' must be a nonempty list of paths')
+            config[name] = [_absolute_path(item, base_dir) for item in value]
+        elif not name.startswith('_') and (name.endswith('_path') or name.endswith('_pkl')):
             config[name] = _absolute_path(value, base_dir)
     if ('profile_library_manifest_path' in config and
             Path(config['profile_library_manifest_path']).name != 'manifest.json'):
@@ -235,10 +365,11 @@ def validate_config(mapping, base_dir=None):
     return config
 
 
-def load_config(path=None):
+def load_config(path=None, *, preset=None):
     """Load and validate a JSON path, mapping, CESS_CONFIG, or the bundled JSON.
 
-    Precedence is explicit path/mapping, then a nonempty CESS_CONFIG environment
+    A named preset excludes path and takes precedence over CESS_CONFIG.
+    Otherwise precedence is path/mapping, then a nonempty CESS_CONFIG environment
     variable, then DEFAULT_CONFIG_PATH. Explicit relative JSON paths are relative
     to the caller's cwd; resources inside them are relative to that JSON's folder.
     For the bundled JSON only (also when explicitly selected), the four runtime
@@ -247,6 +378,10 @@ def load_config(path=None):
     no directories are created and effective absolute paths are recorded.
     Every call returns its own dict, including independent nested extra entries.
     """
+    if preset is not None:
+        if path is not None:
+            raise ValueError('path and preset are mutually exclusive')
+        path = preset_config_path(preset)
     if isinstance(path, Mapping):
         return validate_config(path)
     if path is None:
@@ -256,7 +391,7 @@ def load_config(path=None):
         mapping = json.load(stream)
     if not isinstance(mapping, Mapping):
         raise ValueError('CESS JSON configuration must contain an object/mapping.')
-    if source == DEFAULT_CONFIG_PATH:
+    if preset is not None or source == DEFAULT_CONFIG_PATH:
         for name in _RUNTIME_PATH_FIELDS:
             if name in mapping:
                 mapping[name] = _absolute_path(mapping[name], Path.cwd())

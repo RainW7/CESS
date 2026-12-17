@@ -11,8 +11,17 @@ belongs to the caller. Pixel integration is an additional response, not another
 Gaussian width to infer from the sampling grid.
 """
 
+from collections.abc import Mapping
+from functools import lru_cache
+
 import numpy as np
 from scipy.special import ndtr, erfc
+
+
+@lru_cache(maxsize=2)
+def _quadrature(order):
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    return (nodes + 1.) / 2., weights
 
 
 def _grid(values, name):
@@ -137,8 +146,17 @@ def _cumulative_at(wave, flux, positions):
     return cumulative[interval] + _integral(wave[interval], position, flux[interval], at_position)
 
 
-def _probability(low, high):
+def _probability(low, high, *, adjacent=False):
     """Stable normal-CDF difference, including the positive far tail."""
+    if adjacent:
+        # Neighboring bins share a boundary. Evaluate each lower-tail value
+        # once, reflecting positive edges to avoid loss of tail precision.
+        limits = np.concatenate((low[:, :1], high), axis=1)
+        tail = ndtr(-np.abs(limits))
+        result = np.abs(np.diff(tail, axis=1))
+        crossing = (low < 0) & (high > 0)
+        result[crossing] = 1. - tail[:, 1:][crossing] - tail[:, :-1][crossing]
+        return result
     positive = low >= 0
     # Choose the stable signed limits before evaluating the CDF. np.where is
     # eager, so selecting two completed differences would evaluate four CDFs.
@@ -193,16 +211,43 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
     arrays plus max_work_items local node/bin pairs; no full dense operator is
     allocated. max_subintervals bounds pathological near-zero-width requests.
     """
+    if (response_wave is None) != (response is None):
+        raise ValueError('response_wave and response must be supplied together.')
+    curves = [] if response_wave is None else [response_curve(response_wave, response)]
+    return _convolve(wave, fnu, output_centers, sigma, curves, max_sigma,
+                     quadrature_order, tail_sigma, max_work_items, require_full_coverage,
+                     max_subintervals, multi=False)
+
+
+def convolve_to_bins_multi(wave, fnu, output_centers, sigma, *, responses=None,
+                           max_sigma=None, quadrature_order=8, tail_sigma=8.,
+                           max_work_items=131072, require_full_coverage=True,
+                           max_subintervals=2000000):
+    """Return (incident, folded) on one common integration mesh.
+
+    responses maps names to (observed Angstrom, efficiency) pairs. folded maps
+    the same names to photon-equivalent bin fnu. Units, support requirements
+    and LSF conventions match convolve_to_bins. No dense transfer matrix.
+    """
+    if responses is None:
+        responses = {}
+    if not isinstance(responses, Mapping):
+        raise ValueError('responses must map names to wavelength/response pairs')
+    curves = [response_curve(*pair) for pair in responses.values()]
+    outputs = _convolve(wave, fnu, output_centers, sigma, curves, max_sigma,
+                        quadrature_order, tail_sigma, max_work_items, require_full_coverage,
+                        max_subintervals, multi=True)
+    return outputs[0], dict(zip(responses, outputs[1:], strict=True))
+
+
+def _convolve(wave, fnu, output_centers, sigma, curves, max_sigma, quadrature_order,
+              tail_sigma, max_work_items, require_full_coverage, max_subintervals, multi):
     wave = _grid(wave, 'wave')
     centers = _grid(output_centers, 'output_centers')
     flux = np.asarray(fnu, dtype=float)
     if flux.shape != wave.shape or np.any(~np.isfinite(flux)):
         raise ValueError('fnu must be finite and have the same shape as wave.')
-    if (response_wave is None) != (response is None):
-        raise ValueError('response_wave and response must be supplied together.')
-    weighted = response_wave is not None
-    if weighted:
-        response_wave, response = response_curve(response_wave, response)
+    weighted = bool(curves)
     if quadrature_order not in (8, 16):
         raise ValueError('quadrature_order must be 8 or 16.')
     if not np.isfinite(tail_sigma) or tail_sigma <= 0:
@@ -246,7 +291,7 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
         if not np.isfinite(bound) or bound < 0:
             raise ValueError('max_sigma must be finite and nonnegative.')
     required = np.array([edges[0] - tail_sigma * bound, edges[-1] + tail_sigma * bound])
-    if weighted and (response_wave[0] > required[0] or response_wave[-1] < required[1]):
+    if any(x[0] > required[0] or x[-1] < required[1] for x, _ in curves):
         raise ValueError('Insufficient response coverage: require [{:.12g}, {:.12g}] Angstrom '
                          'including Gaussian support; no response extrapolation.'.format(*required))
     covered = bool(wave[0] <= required[0] and wave[-1] >= required[1])
@@ -258,11 +303,9 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
         raise ValueError('Input spectrum does not overlap the required convolution support.')
     # Include exact crop boundaries and output-bin boundaries in the original
     # linear function; never cut to the nearest native point or extrapolate it.
-    native = np.unique(np.r_[left_limit, wave[(wave > left_limit) & (wave < right_limit)],
-                             edges[(edges > left_limit) & (edges < right_limit)], right_limit])
-    if weighted:
-        native = np.unique(np.r_[native, response_wave[
-            (response_wave > left_limit) & (response_wave < right_limit)]])
+    knots = [wave, edges, *(x for x, _ in curves)]
+    native = np.unique(np.concatenate([[left_limit, right_limit]] + [
+        x[(x > left_limit) & (x < right_limit)] for x in knots]))
     values = np.interp(native, wave, flux)
     midpoints = native[:-1] + np.diff(native) / 2.
     at_edges, at_middle = evaluate(native), evaluate(midpoints)
@@ -303,18 +346,9 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
     parts = parts_float.astype(np.int64)
     cumulative_parts = np.cumsum(parts)
     total = int(cumulative_parts[-1])
-    unweighted_integral = float(np.sum(_integral(native[:-1], native[1:], values[:-1], values[1:])))
-    if weighted:
-        native_response = np.interp(native, response_wave, response)
-        input_integral = float(np.sum(_response_integral(native[:-1], native[1:],
-            values[:-1], values[1:], native_response[:-1], native_response[1:])))
-        absolute_bound = float(np.sum(_response_integral(native[:-1], native[1:],
-            np.abs(values[:-1]), np.abs(values[1:]), native_response[:-1], native_response[1:])))
-    else:
-        input_integral = unweighted_integral
-        absolute_bound = float(np.sum(_integral(native[:-1], native[1:],
-                                                np.abs(values[:-1]), np.abs(values[1:]))))
-    photons = np.zeros(centers.size)
+    transmissions = [np.interp(native, x, t) for x, t in curves]
+    channels = ([None] if multi or not weighted else []) + transmissions
+    bins = [np.zeros(centers.size) for _ in channels]
     sigma_min = float(min(at_edges.min(), at_middle.min()))
     sigma_max = float(max(at_edges.max(), at_middle.max()))
     if np.all(zero_intervals):
@@ -323,13 +357,13 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
         # integral can erase faint continuum after a very strong emission line.
         target = np.searchsorted(edges, midpoints, side='right') - 1
         inside = (target >= 0) & (target < centers.size)
-        pieces = (_response_integral(native[:-1], native[1:], values[:-1], values[1:],
-                                    native_response[:-1], native_response[1:]) if weighted else
-                  _integral(native[:-1], native[1:], values[:-1], values[1:]))
-        photons = np.bincount(target[inside], weights=pieces[inside], minlength=centers.size)
+        for photons, t in zip(bins, channels):
+            pieces = (_integral(native[:-1], native[1:], values[:-1], values[1:]) if t is None
+                      else _response_integral(native[:-1], native[1:], values[:-1], values[1:],
+                                              t[:-1], t[1:]))
+            _add_to_bins(photons, target[inside], pieces[inside])
     else:
-        nodes, weights = np.polynomial.legendre.leggauss(quadrature_order)
-        fractions = (nodes + 1.) / 2.
+        fractions, weights = _quadrature(quadrature_order)
         maximum_bins = min(centers.size, int(np.ceil(2. * tail_sigma * bound / minimum_pixel)) + 2)
         segment_block = max(1, max_work_items // (quadrature_order * max(1, maximum_bins)))
         for start in range(0, total, segment_block):
@@ -344,19 +378,16 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
             flux_span = values[original + 1] - values[original]
             fl = values[original] + fraction_left * flux_span
             fr = values[original] + fraction_right * flux_span
-            if weighted:
-                response_span = native_response[original + 1] - native_response[original]
-                tl = native_response[original] + fraction_left * response_span
-                tr = native_response[original] + fraction_right * response_span
             positions = left[:, None] + (right - left)[:, None] * fractions
             node_sigma = evaluate(positions)
             sigma_min = min(sigma_min, float(node_sigma.min()))
             sigma_max = max(sigma_max, float(node_sigma.max()))
-            w0, w1 = _basis_integrals(left, right)
             common = (right - left)[:, None] * weights / (2. * positions)
-            basis0, basis1 = common * (1. - fractions), common * fractions
-            basis0 *= (w0 / basis0.sum(axis=1))[:, None]
-            basis1 *= (w1 / basis1.sum(axis=1))[:, None]
+            if multi or not weighted:
+                w0, w1 = _basis_integrals(left, right)
+                basis0, basis1 = common * (1. - fractions), common * fractions
+                basis0 *= (w0 / basis0.sum(axis=1))[:, None]
+                basis1 *= (w1 / basis1.sum(axis=1))[:, None]
             if weighted:
                 # Each factor is linear on this merged interval. Normalize
                 # three positive quadratic bases, rather than interpolating
@@ -368,31 +399,40 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
                 basis00 *= (b00 / basis00.sum(axis=1))[:, None]
                 basis01 *= (b01 / basis01.sum(axis=1))[:, None]
                 basis11 *= (b11 / basis11.sum(axis=1))[:, None]
-                photon_weights = ((fl * tl)[:, None] * basis00 +
-                                  (fl * tr + fr * tl)[:, None] * basis01 +
-                                  (fr * tr)[:, None] * basis11)
-            else:
-                photon_weights = fl[:, None] * basis0 + fr[:, None] * basis1
-            # Intervals with identically zero sampled sigma are integrated
-            # analytically. Added bin-edge knots ensure each lies in one bin.
-            exact_zero = np.all(node_sigma == 0, axis=1) & zero_intervals[original]
-            if np.any(exact_zero):
-                target = np.searchsorted(edges, (left[exact_zero] + right[exact_zero]) / 2., side='right') - 1
-                keep = (target >= 0) & (target < centers.size)
-                exact = (_response_integral(left[exact_zero], right[exact_zero],
-                    fl[exact_zero], fr[exact_zero], tl[exact_zero], tr[exact_zero]) if weighted else
-                    _integral(left[exact_zero], right[exact_zero], fl[exact_zero], fr[exact_zero]))
-                _add_to_bins(photons, target[keep], exact[keep])
-            active = ~exact_zero
+            # Each zero-width interval lies in one bin. All channels share
+            # the same target indices, including isolated delta nodes.
+            exact = np.all(node_sigma == 0, axis=1) & zero_intervals[original]
+            active = ~exact
             position = positions[active].ravel()
             node_width = node_sigma[active].ravel()
-            node_flux = photon_weights[active].ravel()
             delta = node_width == 0
-            if np.any(delta):
-                target = np.searchsorted(edges, position[delta], side='right') - 1
-                keep = (target >= 0) & (target < centers.size)
-                _add_to_bins(photons, target[keep], node_flux[delta][keep])
-            position, node_width, node_flux = position[~delta], node_width[~delta], node_flux[~delta]
+            if exact.any():
+                target = np.searchsorted(edges, (left[exact]+right[exact])/2., side='right') - 1
+                inside = (target >= 0) & (target < centers.size)
+            if delta.any():
+                dest = np.searchsorted(edges, position[delta], side='right') - 1
+                keep = (dest >= 0) & (dest < centers.size)
+            node_fluxes = []
+            for photons, t in zip(bins, channels):
+                if t is None:
+                    weights_t = fl[:, None] * basis0 + fr[:, None] * basis1
+                else:
+                    response_span = t[original + 1] - t[original]
+                    tl = t[original] + fraction_left * response_span
+                    tr = t[original] + fraction_right * response_span
+                    weights_t = ((fl * tl)[:, None] * basis00 +
+                                 (fl * tr + fr * tl)[:, None] * basis01 +
+                                 (fr * tr)[:, None] * basis11)
+                if exact.any():
+                    args = left[exact], right[exact], fl[exact], fr[exact]
+                    pieces = (_integral(*args) if t is None else
+                              _response_integral(*args, tl[exact], tr[exact]))
+                    _add_to_bins(photons, target[inside], pieces[inside])
+                flat_flux = weights_t[active].ravel()
+                if delta.any():
+                    _add_to_bins(photons, dest[keep], flat_flux[delta][keep])
+                node_fluxes.append(flat_flux[~delta])
+            position, node_width = position[~delta], node_width[~delta]
             if not position.size:
                 continue
             first = np.maximum(0, np.searchsorted(edges, position - tail_sigma * node_width, side='right') - 1)
@@ -409,8 +449,26 @@ def convolve_to_bins(wave, fnu, output_centers, sigma, *, response_wave=None,
                 index = np.clip(index, 0, centers.size - 1)
                 lower = (edges[index] - position[:, None]) / node_width[:, None]
                 upper = (edges[index + 1] - position[:, None]) / node_width[:, None]
-                contribution = node_flux[:, None] * _probability(lower, upper)
-                _add_to_bins(photons, index[good], contribution[good])
+                probability = (_probability(lower, upper, adjacent=True) if multi
+                               else _probability(lower, upper))
+                targets = index[good]
+                for photons, node_flux in zip(bins, node_fluxes):
+                    _add_to_bins(photons, targets, (node_flux[:, None] * probability)[good])
+    if multi:
+        return [centers / widths * photons for photons in bins]
+    photons = bins[0]
+    unweighted_integral = float(np.sum(_integral(native[:-1], native[1:], values[:-1], values[1:])))
+    if weighted:
+        response_wave, _ = curves[0]
+        native_response = transmissions[0]
+        input_integral = float(np.sum(_response_integral(native[:-1], native[1:],
+            values[:-1], values[1:], native_response[:-1], native_response[1:])))
+        absolute_bound = float(np.sum(_response_integral(native[:-1], native[1:],
+            np.abs(values[:-1]), np.abs(values[1:]), native_response[:-1], native_response[1:])))
+    else:
+        input_integral = unweighted_integral
+        absolute_bound = float(np.sum(_integral(native[:-1], native[1:],
+                                                np.abs(values[:-1]), np.abs(values[1:]))))
     output = centers / widths * photons
     tail_bound = float(erfc(tail_sigma / np.sqrt(2.)))
     diagnostics = dict(edges=edges, widths=widths, bin_edges=edges, bin_widths=widths,

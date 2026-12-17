@@ -88,19 +88,14 @@ def build_jobs(inputs, output, config, options, mode="standard", seed=0,
         source = open_product(path) if mode == 'el-detect' else h5py.File(str(path), 'r')
         with source as product:
             handle = product.legacy_view() if mode == 'el-detect' else product
-            if "ID" not in handle:
-                raise ValueError("Input is missing ID: {}".format(path))
-            count = len(handle["ID"])
+            if mode == 'el-detect':
+                count, spectral_length, columns = len(handle['ID']), 0, 0
+            else:
+                from cess.io.catalog_adapter import catalog_adapter
+                count, spectral_length, columns = catalog_adapter(handle, config).dimensions()
             if source_start > count or (source_stop is not None and source_stop > count):
                 raise ValueError("Requested source interval exceeds {} IDs in {}".format(count, path))
             end = count if source_stop is None else source_stop
-            spectral_length, columns = 0, 0
-            if "best_fit/wavelength_rest" in handle:
-                spectral_length = len(handle["best_fit/wavelength_rest"])
-            if "parameters" in handle and handle["parameters"].ndim == 2:
-                columns = handle["parameters"].shape[1]
-            if mode != "el-detect" and (not spectral_length or "best_fit/z" not in handle):
-                raise ValueError("Expected a BayeSED best_fit SED input: {}".format(path))
         size = chunk_size or max(1, end - source_start)
         intervals = [(begin, min(begin + size, end)) for begin in range(source_start, end, size)]
         if end == source_start:
@@ -141,7 +136,9 @@ def parser(default_layout='structured'):
     commands = root.add_subparsers(dest="command", required=True)
     for command in ("simulate", "el-detect"):
         item = commands.add_parser(command)
-        item.add_argument("--config", type=Path, help="JSON config; resources relative to this file")
+        selection = item.add_mutually_exclusive_group()
+        selection.add_argument("--preset", choices=("csst_1d_v11", "legacy_v10"))
+        selection.add_argument("--config", type=Path, help="JSON config; resources relative to this file")
         item.add_argument("-i", "--input", nargs="+", help="HDF5 files, directories or quoted globs")
         item.add_argument("-o", "--output", type=Path, help="Output directory; existing products are never overwritten")
         item.add_argument('--output-layout', choices=('legacy', 'structured'), default=default_layout,
@@ -331,7 +328,7 @@ def main(argv=None, default_layout='structured'):
             return 0
         if arguments.resume and arguments.manifest is None:
             raise ValueError('--resume requires --manifest PATH')
-        config = load_config(arguments.config)
+        config = load_config(arguments.config, preset=arguments.preset)
         is_el = arguments.command == "el-detect"
         mode = "el-detect" if is_el else arguments.mode
         all_effects = getattr(arguments, 'all_effects', False)

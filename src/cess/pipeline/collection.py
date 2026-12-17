@@ -26,14 +26,14 @@ class SpectralResults:
     padding and ``offsets`` after padding, preserving their conversion boundary.
     """
 
-    def __init__(self, waves, *, paired=False, wave_error=False):
+    def __init__(self, waves, *, paired=False, wave_error=False, zero_proxy=True):
         self.waves, self.paired = waves, paired
         self._prefixes = tuple(prefix for band in _BANDS for prefix in
-                               ((band.lower(),) if paired else (band.lower(), band.lower() + '0')))
+                               ((band.lower(),) if paired or not zero_proxy else (band.lower(), band.lower() + '0')))
         fields = _PAIRED_FIELDS if paired else _BASE_FIELDS
         self._rows = {prefix + '_' + field: [] for prefix in self._prefixes for field in fields}
         offset_prefixes = tuple(band.lower() for band in _BANDS)
-        if not paired:
+        if not paired and zero_proxy:
             offset_prefixes += tuple(band.lower() + '0' for band in _BANDS)
         self._offset_rows = {prefix + '_wave_off': [] for prefix in offset_prefixes} if wave_error else {}
 
