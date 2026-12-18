@@ -1,4 +1,4 @@
-# CESS v1.0.0 快速开始
+# CESS v1.1.0 快速开始
 
 [English](QUICKSTART.md) | 简体中文
 
@@ -13,7 +13,7 @@ conda create -n cess python=3.12 pip -y
 conda activate cess
 cd /path/to/CESS
 python -m pip install '.[tools,plot]'
-cess --version   # 1.0.0
+cess --version   # 1.1.0
 ```
 
 如需在 Linux/HPC 集群（如 glibc 2.17）离线安装或启用图形界面（`viewer`），见[安装指南](INSTALL_zh-CN.md)。

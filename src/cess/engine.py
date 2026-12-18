@@ -44,7 +44,8 @@ class emulator(SpectraMixin, DetectorMixin, LineDetectionMixin):
         # Class-level calls retain the original static API and legacy default.
         from functools import partial
         self.response_electron_rate = partial(
-            self.response_electron_rate, constants_standard=self.config['constants_standard'])
+            self.response_electron_rate,
+            constants_standard=self.config.get('constants_standard', 'legacy'))
         self._legacy_background_warning_issued = False
         self.rootpath = self.config['_config_dir']
         self.sedpath = os.fspath(SED_file_path) if SED_file_path else self.config.get('input_path', '')

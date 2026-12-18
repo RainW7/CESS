@@ -1,8 +1,8 @@
-# CESS v1.0.0 User Guide
+# CESS v1.1.0 User Guide
 
 [English](USER_GUIDE.md) | [简体中文](USER_GUIDE_zh-CN.md)
 
-This guide covers end-to-end usage of **CESS v1.0.0** for both **1D large-sample CSST slitless spectroscopy (`cess`)** and **2D multi-order modeling, galaxy kinematics, full-CCD simulation, and 2D→1D extraction (`cess.slitless2d`)**. For physical equations and modeling conventions, see [SCIENCE_MODELS.md](SCIENCE_MODELS.md).
+This guide covers end-to-end usage of **CESS v1.1.0** for both **1D large-sample CSST slitless spectroscopy (`cess`)** and **2D multi-order modeling, galaxy kinematics, full-CCD simulation, and 2D→1D extraction (`cess.slitless2d`)**. For physical equations and modeling conventions, see [SCIENCE_MODELS.md](SCIENCE_MODELS.md).
 
 ---
 
@@ -25,7 +25,7 @@ conda create -n cess python=3.12 pip -y
 conda activate cess
 cd /path/to/CESS
 python -m pip install '.[tools,plot]'
-cess --version   # 1.0.0
+cess --version   # 1.1.0
 ```
 
 Optional extras:

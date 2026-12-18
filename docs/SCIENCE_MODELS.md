@@ -1,4 +1,4 @@
-# CESS v1.0.0 — Scientific Models & Physical Conventions
+# CESS v1.1.0 — Scientific Models & Physical Conventions
 
 [English](SCIENCE_MODELS.md) | [简体中文](SCIENCE_MODELS_zh-CN.md)
 

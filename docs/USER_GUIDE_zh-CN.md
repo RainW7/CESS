@@ -1,8 +1,8 @@
-# CESS v1.0.0 中文用户指南
+# CESS v1.1.0 中文用户指南
 
 [English](USER_GUIDE.md) | 简体中文
 
-本指南介绍 **CESS v1.0.0** 的完整使用流程，涵盖 **一维大样本模拟（`cess`）** 与 **二维多级次建模、星系运动学、全芯片模拟及 2D→1D 提取（`cess.slitless2d`）**。各物理方程与模型细节请配合阅读[科学模型与物理约定](SCIENCE_MODELS_zh-CN.md)。
+本指南介绍 **CESS v1.1.0** 的完整使用流程，涵盖 **一维大样本模拟（`cess`）** 与 **二维多级次建模、星系运动学、全芯片模拟及 2D→1D 提取（`cess.slitless2d`）**。各物理方程与模型细节请配合阅读[科学模型与物理约定](SCIENCE_MODELS_zh-CN.md)。
 
 ---
 
@@ -25,7 +25,7 @@ conda create -n cess python=3.12 pip -y
 conda activate cess
 cd /path/to/CESS
 python -m pip install '.[tools,plot]'
-cess --version   # 1.0.0
+cess --version   # 1.1.0
 ```
 
 可选附加组件：

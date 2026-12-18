@@ -1,4 +1,4 @@
-# CESS v1.0.0 Quick Start
+# CESS v1.1.0 Quick Start
 
 [English](QUICKSTART.md) | [简体中文](QUICKSTART_zh-CN.md)
 
@@ -13,7 +13,7 @@ conda create -n cess python=3.12 pip -y
 conda activate cess
 cd /path/to/CESS
 python -m pip install '.[tools,plot]'
-cess --version   # 1.0.0
+cess --version   # 1.1.0
 ```
 
 For headless Linux/HPC clusters (e.g. glibc 2.17) or optional extras (`viewer`, `render`), see [INSTALL.md](INSTALL.md).

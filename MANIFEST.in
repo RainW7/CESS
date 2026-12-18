@@ -43,6 +43,7 @@ include docs/INSTRUMENT_MODEL_251106917.md docs/INSTRUMENT_MODEL_251106917_zh-CN
 include docs/MGE_MODELS.md docs/MGE_MODELS_zh-CN.md docs/MGE_BUNDLE_FORMAT.md
 include docs/RELEASE_NOTES_v0.9.0.md docs/RELEASE_NOTES_v0.9.0_zh-CN.md
 include docs/RELEASE_NOTES_v1.0.0.md docs/RELEASE_NOTES_v1.0.0_zh-CN.md
+include docs/RELEASE_NOTES_v1.1.0.md docs/RELEASE_NOTES_v1.1.0_zh-CN.md
 include docs/SLITLESS2D_GUIDE.md docs/SLITLESS2D_GUIDE_zh-CN.md
 include docs/RESOURCE_MANIFEST.json
 include docs/migration_py312_20261023/requirements-macos-arm64-py312.lock

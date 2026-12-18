@@ -1,4 +1,4 @@
-# CESS v1.0.0 — 二维无缝光谱建模与运动学指南 (`cess.slitless2d`)
+# CESS v1.1.0 — 二维无缝光谱建模与运动学指南 (`cess.slitless2d`)
 
 [English](SLITLESS2D_GUIDE.md) | 简体中文
 

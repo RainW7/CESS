@@ -1,4 +1,4 @@
-# CESS v1.0.0 — 2D Slitless Spectroscopy & Kinematics Guide (`cess.slitless2d`)
+# CESS v1.1.0 — 2D Slitless Spectroscopy & Kinematics Guide (`cess.slitless2d`)
 
 [English](SLITLESS2D_GUIDE.md) | [简体中文](SLITLESS2D_GUIDE_zh-CN.md)
 

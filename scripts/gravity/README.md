@@ -4,9 +4,9 @@
 
 For thousands of independent catalogues, use the [whole-file job-array workflow](ARRAY.md), with survey-specific memory requests and a separate output, log, and resume manifest for each input. The `cess.pbs` workflow below is for smaller single-node batches with user-configured resources.
 
-These scripts run CESS on a PBS compute node. Preflight expects `1.0.0 / 20261027-D5`; deploy that source version in a Python 3.12 Linux environment and run preflight before submitting a job. For 2D raw BayeSED simulations, see `slitless2d_bayesed_batch.py` and `slitless2d_bayesed.pbs` in this directory.
+These scripts run CESS on a PBS compute node. Preflight expects `1.1.0 / 20261027-D5`; deploy that source version in a Python 3.12 Linux environment and run preflight before submitting a job. For 2D raw BayeSED simulations, see `slitless2d_bayesed_batch.py` and `slitless2d_bayesed.pbs` in this directory.
 
-## Deploy the v1.0.0 source package
+## Deploy the v1.1.0 source package
 
 The Gravity login node uses glibc 2.17. Follow the [Linux installation steps](../../docs/INSTALL.md#gravity--linux-with-glibc-217); Linux platform markers automatically select glibc 2.17-compatible NumPy/SciPy/h5py wheels without changing physical parameters.
 
@@ -14,7 +14,7 @@ The Gravity login node uses glibc 2.17. Follow the [Linux installation steps](..
 
 Jobs depend on the code and dependency identity captured during preparation. Updating the repository does not update existing campaigns. Keep the source and environment used by active jobs unchanged, and deploy updates after those jobs finish.
 
-Clone or upload the CESS v1.0.0 source tree (or `cess-1.0.0.tar.gz`) to a clean deployment directory on the server and install it into a Python 3.12 environment:
+Clone or upload the CESS v1.1.0 source tree (or `cess-1.1.0.tar.gz`) to a clean deployment directory on the server and install it into a Python 3.12 environment:
 
 ```bash
 git clone https://github.com/RainW7/CESS.git
@@ -25,9 +25,9 @@ python -m pip install .
 python -c 'import cess; from cess.contracts import REPAIR_REVISION; print(cess.__version__, REPAIR_REVISION)'
 ```
 
-The last command must print `1.0.0 20261027-D5`. In an environment with CESS already installed, replace the installation command with `python -m pip install --force-reinstall --no-deps .`, provided the existing dependencies meet the requirements; then run `python -m pip check`. Wait for running jobs to finish before replacing their source or environment. Do not copy a Mac Conda environment to Linux.
+The last command must print `1.1.0 20261027-D5`. In an environment with CESS already installed, replace the installation command with `python -m pip install --force-reinstall --no-deps .`, provided the existing dependencies meet the requirements; then run `python -m pip check`. Wait for running jobs to finish before replacing their source or environment. Do not copy a Mac Conda environment to Linux.
 
-The 1D engine uses the arXiv:2511.06917v2 three-band ranges, central resolving powers, and output sampling; see the [instrument model](../../docs/INSTRUMENT_MODEL_251106917.md). For 2D raw BayeSED simulations on Gravity, use `slitless2d_bayesed_batch.py` and `slitless2d_bayesed.pbs` (see the [2D user guide](../../docs/SLITLESS2D_GUIDE.md)). Manifests from earlier versions cannot resume a v1.0.0 run; prepare a fresh run directory when upgrading. Interrupted v1.0.0 jobs can resume using their original manifests.
+The 1D engine uses the arXiv:2511.06917v2 three-band ranges, central resolving powers, and output sampling; see the [instrument model](../../docs/INSTRUMENT_MODEL_251106917.md). For 2D raw BayeSED simulations on Gravity, use `slitless2d_bayesed_batch.py` and `slitless2d_bayesed.pbs` (see the [2D user guide](../../docs/SLITLESS2D_GUIDE.md)). Manifests from earlier versions cannot resume a v1.1.0 run; prepare a fresh run directory when upgrading. Interrupted v1.1.0 jobs can resume using their original manifests.
 
 ## Single-node preflight and small batches
 
@@ -43,7 +43,7 @@ export CESS_CONFIG=/path/to/config/emulator_parameters.json
 export CESS_INPUT=/path/to/data/catalogue_001.hdf5
 export CESS_OUTPUT=/path/to/results/run001/catalogue_001
 export CESS_MANIFEST=/path/to/manifests/run001/catalogue_001.json
-export CESS_EXPECTED_VERSION=1.0.0 CESS_EXPECTED_REVISION=20261027-D5
+export CESS_EXPECTED_VERSION=1.1.0 CESS_EXPECTED_REVISION=20261027-D5
 export CESS_CPUS=1 CESS_WORKERS=1 CESS_SEED=1214
 unset CESS_CHUNK_SIZE CESS_MEMORY_BUDGET_GIB
 export CESS_MODE=standard CESS_OUTPUT_LAYOUT=structured CESS_RESUME=0

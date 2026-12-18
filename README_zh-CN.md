@@ -1,10 +1,10 @@
-# CESS v1.0.0
+# CESS v1.1.0
 
 **CSST Emulator for Slitless Spectroscopy — CSST 一维与二维无缝光谱模拟器**
 
 [English](README.md) | 简体中文
 
-**CESS** 是面向**中国空间站巡天望远镜（CSST）**无缝光谱仪（**GU**、**GV**、**GI**，2550–10000 Å）的开源 Python 模拟与科学分析软件包。v1.0.0 版本将高速一维大样本模拟器与高保真二维多级次/运动学正演引擎整合为统一框架，覆盖从千万级星系巡天预研到单目标/全芯片二维精细分析的完整科研需求：
+**CESS** 是面向**中国空间站巡天望远镜（CSST）**无缝光谱仪（**GU**、**GV**、**GI**，2550–10000 Å）的开源 Python 模拟与科学分析软件包。CESS 将高速一维大样本模拟器与高保真二维多级次/运动学正演引擎整合为统一框架，覆盖从千万级星系巡天预研到单目标/全芯片二维精细分析的完整科研需求：
 
 1. **一维高速无缝光谱模拟器（`cess`）** — 直接读取 BayeSED 等星系光谱库，在大样本尺度上快速生成 GU/GV/GI 一维模拟光谱，包含星系形态自展宽、波长定标误差与协方差传播、七波段及零级合成测光、发射线自动检测与流量测量，并附带中英文 HDF5 桌面浏览器。
 2. **二维多级次无缝建模与运动学引擎（`cess.slitless2d`）** — 接入官方 `csst_msc_sim`（`release_v3.0`）12 块光谱芯片的 24 套光栅配置、级次透过率与高阶视场畸变模型，实现 `0, +1, +2, +3, -1, -2` 多级次二维图像正演与非高斯二维光学 PSF 卷积；内置展源盘星系旋转曲线恢复、PSF 像差容限与拥挤场联合退混、团块盘/核球/金属丰度梯度系统误差建模、多进程并行全芯片（`9232 × 9216`）与 12 芯片指向模拟（含探测器 16 通道/饱和/宇宙线/坏像元 `DQ` 掩膜），以及 2D→1D Boxcar/Horne 最优提取和 0/1 级信噪比评估。
@@ -21,7 +21,7 @@ conda activate cess
 git clone https://github.com/RainW7/CESS.git
 cd CESS
 python -m pip install '.[tools,plot]'
-cess --version   # 1.0.0
+cess --version   # 1.1.0
 ```
 
 离线安装包、Linux 集群无界面部署及可选组件（`viewer`、`render`）见[安装指南](docs/INSTALL_zh-CN.md)。
@@ -29,9 +29,9 @@ cess --version   # 1.0.0
 ### 一维大样本模拟（命令行）
 
 ```bash
-# 生成 4 个星系的示例输入并运行完整一维模拟
+# 生成 4 个星系的示例输入并运行完整一维模拟（--preset csst_1d_v11 启用 v1.1.0 物理与仪器预设）
 python examples/make_toy_input.py toy.hdf5 --sources 4
-cess simulate -i toy.hdf5 -o results --all-effects --seed 1214
+cess simulate -i toy.hdf5 -o results --preset csst_1d_v11 --all-effects --seed 1214
 
 # 使用桌面图形界面查看模拟结果（可选）
 cess-viewer results/CSST_grism_toy_4.hdf5
@@ -84,10 +84,10 @@ scene, order_images, prov, inst = simulate_parametric_galaxy(
 
 | 模块 | 主要科研能力 |
 | :--- | :--- |
-| **一维星表模拟器 (`cess`)** | BayeSED HDF5 批量读取、精确光子响应积分、星系形态自展宽（Sérsic 查表库与正值 MGE strip）、波长定标误差（WCE）重采样及相邻像元协方差、`paired-wce` 共享噪声对照、七波段（`NUV u g r i z y`）与零级测光、发射线检测与窗口通量测量、分片并行与断点续跑 |
+| **一维星表模拟器 (`cess`)** | BayeSED HDF5 与 `ModernCatalogAdapter` 读取、对齐官方 `csst_msc_sim v3.0` 的 `csst_1d_v11` 预设（兼顾 `legacy_v10` 兼容）、精确光子响应积分、连续矢量化 Sérsic MGE 形态自展宽与 1D Horne (1986) 最优提取、通量守恒 `wavelength_shift` 波长定标误差与 `paired-wce` 对照、Hoyt-CDF 椭圆 Kron 七波段（`NUV u g r i z y`）与零级测光、`GU/GV/GI` 匹配滤波发射线检测及 10 条强制原子线测量、分片并行与断点续跑 |
 | **HDF5 桌面浏览器 (`cess-viewer`)** | 中英文只读交互界面，支持逐源一维光谱浏览、星表散点/直方图探索、条件筛选与 CSV/图像导出 |
-| **二维多级次引擎 (`cess.slitless2d`)** | 支持参数化输入、CESS 1D 产物与原始未卷积 BayeSED 光谱；渲染 `0, +1, +2, +3, -1, -2` 多级次；任意实数 Sérsic $n \in [0.5, 8]$ 精确 Gauss-Jacobi 积分、自适应分环与 2× 可分离 FFT 连续谱卷积；非高斯二维光学 PSF（`CSSTOpticalPSF`、`FITS2DPSFOptics` 及兼容国家天文台 PCA 库的 `CSSTSLSPSFInterp`）；官方 `FieldDistModel_v2.0` 高阶视场畸变 |
-| **二维星系运动学与系统误差** | 连续源平面正演拟合（`fit_kinematics_2d`、`fit_multiroll_kinematics_2d`）与模型无关 PV 质心提取；支持多滚转角/对向光栅（`GI2+GI1`）及跨波段（`GV+GI`）联合拟合；PSF 波前误差容限分析、拥挤场联合污染退混、团块 H II 盘/核球+盘与恒星 Balmer 吸收/径向 `[N II]/Hα` 梯度系统误差建模，以及 CSST 宽/深场产率与 Tully-Fisher 偏差预研 |
+| **二维多级次引擎 (`cess.slitless2d`)** | 支持参数化输入、CESS 1D 产物与原始未卷积 BayeSED 光谱；渲染 `0, +1, +2, +3, -1, -2` 多级次；Gauss-Jacobi 与低指标积分支持任意实数 Sérsic $n \in [0.2, 8.0]$；DR9 Tractor 形态导入与强制 `REX`/`PSF` 倾角解耦；自适应分环与 2× 可分离 FFT 连续谱卷积；非高斯二维光学 PSF（`CSSTOpticalPSF`、`FITS2DPSFOptics` 及兼容国家天文台 PCA 库的 `CSSTSLSPSFInterp`）；官方 `FieldDistModel_v2.0` 高阶视场畸变与实测标称残差定标 |
+| **二维星系运动学与系统误差** | 连续源平面正演拟合（`fit_kinematics_2d`、`fit_multiroll_kinematics_2d`），内置 `[S II] λλ6716,6731`、`(Re_star, Re_gas, Rt_phys)` 尺度解耦、盲 `(Δx_j, Δy_j, v_sys)` 联合定心（`±1,800 km/s`）与 Schur 补协方差；177 节点稠密/多尺度共享发射线场（`fit_shared_emission_map`）；4 组别定标 `Q(D, W, Z_soft)` 筛选、多峰诊断与标准群体统计；多历元 `GV+GI` 跨波段联合拟合（含单波段自动退回）；深场 `AB <= 24` 发射线星系与银纬恒星拥挤背景场；模型无关 PV 质心提取与 CSST 宽/深场 Tully-Fisher 预研 |
 | **全芯片 / 12 芯片模拟与光谱提取** | 多进程并行全尺寸 `9232 × 9216` 单芯片与 12 块光谱芯片指向模拟（含双光栅接缝源平面切分、边缘入画源、16 通道读出/饱和溢流/宇宙线/坏像元与 5-bit `DQ` 掩膜）；2D→1D Boxcar 与 Horne 最优光谱提取、0 级孔径/Kron/2D 匹配滤波测光及 2D vs 1D 信噪比对标 |
 
 ---
@@ -124,7 +124,7 @@ CESS/
 - **二维无缝光谱专题**：[二维无缝建模与运动学指南](docs/SLITLESS2D_GUIDE_zh-CN.md) · [二维技术报告存档（v2–v7）](docs/slitless2d_reports/README.md)
 - **物理模型与数据格式**：[科学模型与物理约定](docs/SCIENCE_MODELS_zh-CN.md) · [CSST 仪器参考参数](docs/INSTRUMENT_MODEL_251106917_zh-CN.md) · [MGE 形态模型](docs/MGE_MODELS_zh-CN.md) · [HDF5 输出格式说明](docs/OUTPUT_LAYOUT_zh-CN.md) · [HDF5 桌面浏览器](docs/VIEWER_zh-CN.md)
 - **集群与大规模计算**：[Gravity / PBS 使用说明](scripts/gravity/README_zh-CN.md) · [大批量星表作业数组](scripts/gravity/ARRAY_zh-CN.md)
-- **发布与许可**：[v1.0.0 发布说明](docs/RELEASE_NOTES_v1.0.0_zh-CN.md) · [版本变更记录](CHANGELOG_zh-CN.md) · [MIT 许可协议](LICENSE) · [随包资源说明](RESOURCE_NOTICE_zh-CN.md)
+- **发布与许可**：[v1.1.0 发布说明](docs/RELEASE_NOTES_v1.1.0_zh-CN.md) · [v1.0.0 发布说明](docs/RELEASE_NOTES_v1.0.0_zh-CN.md) · [版本变更记录](CHANGELOG_zh-CN.md) · [MIT 许可协议](LICENSE) · [随包资源说明](RESOURCE_NOTICE_zh-CN.md)
 
 ---
 

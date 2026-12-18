@@ -2,7 +2,7 @@
 
 [English](OUTPUT_LAYOUT.md) | [简体中文](OUTPUT_LAYOUT_zh-CN.md)
 
-适用于 CESS v1.0.0。schema 3.0 整理存储和访问接口；2.5 兼容输出保留。
+适用于 CESS v1.0.0+。schema 3.0 整理存储和访问接口；2.5 兼容输出保留。
 参数表与光谱字段按名称、单位、axis_order及definition属性读取；
 常见科学量的解释见[用户指南](USER_GUIDE_zh-CN.md)。
 

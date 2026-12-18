@@ -1,4 +1,4 @@
-# CESS v1.0.0
+# CESS v1.1.0
 
 **CSST Emulator for Slitless Spectroscopy**
 
@@ -21,7 +21,7 @@ conda activate cess
 git clone https://github.com/RainW7/CESS.git
 cd CESS
 python -m pip install '.[tools,plot]'
-cess --version   # 1.0.0
+cess --version   # 1.1.0
 ```
 
 See [docs/INSTALL.md](docs/INSTALL.md) for offline wheels, headless HPC/Linux installation, and optional extras (`viewer`, `render`).
@@ -29,9 +29,9 @@ See [docs/INSTALL.md](docs/INSTALL.md) for offline wheels, headless HPC/Linux in
 ### 1D Large-Sample Simulation (CLI)
 
 ```bash
-# Generate a 4-galaxy toy input and run full 1D simulation
+# Generate a 4-galaxy toy input and run full 1D simulation (use --preset csst_1d_v11 for v1.1.0 physics)
 python examples/make_toy_input.py toy.hdf5 --sources 4
-cess simulate -i toy.hdf5 -o results --all-effects --seed 1214
+cess simulate -i toy.hdf5 -o results --preset csst_1d_v11 --all-effects --seed 1214
 
 # Inspect outputs in the interactive desktop HDF5 viewer (optional)
 cess-viewer results/CSST_grism_toy_4.hdf5
@@ -84,10 +84,10 @@ scene, order_images, prov, inst = simulate_parametric_galaxy(
 
 | Module | Scientific Capabilities |
 | :--- | :--- |
-| **1D Catalog Emulator (`cess`)** | BayeSED HDF5 ingestion, exact photon-rate throughput folding, galaxy morphology self-broadening (Sérsic lookup & positive MGE strip), wavelength-calibration error (WCE) resampling with lag-1 covariance, `paired-wce` comparison mode, 7-band (`NUV u g r i z y`) and 0th-order photometry, automated emission-line peak detection & window flux measurement, chunked multiprocessing & resumable batch runs |
+| **1D Catalog Emulator (`cess`)** | BayeSED HDF5 & `ModernCatalogAdapter` ingestion, official `csst_msc_sim v3.0`-aligned `csst_1d_v11` preset (plus `legacy_v10` compatibility), exact photon-rate throughput folding, continuous vectorized Sérsic MGE morphology & 1D Horne (1986) optimal extraction, flux-conserving `wavelength_shift` WCE & `paired-wce` mode, Hoyt-CDF elliptical Kron 7-band (`NUV u g r i z y`) and 0th-order photometry, `GU/GV/GI` matched-filter emission-line detection & 10 forced atomic lines, chunked multiprocessing & resumable batch runs |
 | **Desktop Viewer (`cess-viewer`)** | Bilingual (EN/ZH) read-only HDF5 browser with per-source 1D spectrum visualization, catalog scatter/histogram plotting, expression filtering, and CSV/figure export |
-| **2D Multi-Order Engine (`cess.slitless2d`)** | Parametric, CESS 1D, and raw BayeSED inputs; orders `0, +1, +2, +3, -1, -2`; Gauss-Jacobi quadrature for arbitrary Sérsic $n \in [0.5, 8]$; adaptive rings & 2× separable FFT continuum convolution; non-Gaussian 2D optical PSF (`CSSTOpticalPSF`, `FITS2DPSFOptics`, and `CSSTSLSPSFInterp` for NAOC PCA libraries); official `FieldDistModel_v2.0` high-order focal-plane distortion |
-| **2D Kinematics & Systematics** | Continuous source-plane forward modeling (`fit_kinematics_2d`, `fit_multiroll_kinematics_2d`) with two-stage IRLS and Gauss-Newton uncertainties; model-independent PV centroid extraction; PSF wavefront tolerance diagnostics; crowded-field joint contamination deblending; multi-band `GV+GI` joint fitting & CSST Wide/Deep Tully-Fisher forecasts; clumpy H II disks, bulge+disk Balmer absorption, and radial `[N II]/Hα` metallicity gradients |
+| **2D Multi-Order Engine (`cess.slitless2d`)** | Parametric, CESS 1D, and raw BayeSED inputs; orders `0, +1, +2, +3, -1, -2`; Gauss-Jacobi & low-index quadrature for arbitrary Sérsic `0.2 <= n <= 8.0`; DR9 Tractor morphology ingestion with mandatory `REX`/`PSF` inclination decoupling; adaptive rings & 2× separable FFT continuum convolution; non-Gaussian 2D optical PSF (`CSSTOpticalPSF`, `FITS2DPSFOptics`, and `CSSTSLSPSFInterp` for NAOC PCA libraries); official `FieldDistModel_v2.0` high-order focal-plane distortion & measured nominal residual calibration |
+| **2D Kinematics & Systematics** | Continuous source-plane forward modeling (`fit_kinematics_2d`, `fit_multiroll_kinematics_2d`) with `[S II] λλ6716,6731`, `(Re_star, Re_gas, Rt_phys)` decoupling, blind `(Δx_j, Δy_j, v_sys)` recentering (`±1,800 km/s`) & Schur-complement covariance; 177-node dense / multi-scale shared emission map (`fit_shared_emission_map`); 4-cohort calibrated `Q(D, W, Z_soft)` selection, multimodal diagnostics & standardized statistics; multi-epoch `GV+GI` joint fitting with single-band auto-fallback; deep `AB <= 24` emission-line galaxy & Galactic-latitude star crowding fields; model-independent PV extraction & CSST Wide/Deep Tully-Fisher forecasts |
 | **Full-CCD / 12-Chip & Extraction** | Memory-safe parallel `9232 × 9216` single-CCD and 12-chip sky-pointing simulation with split-seam partitioning, off-detector inflow, and realistic detector effects (16-channel readout, saturation/blooming, cosmic rays, bad pixels/columns, 5-bit `DQ` mask); 2D→1D Boxcar & Horne optimal extraction; 0th-order circular/Kron/2D matched-filter photometry & direct 2D-vs-1D SNR benchmarking |
 
 ---
@@ -124,7 +124,7 @@ CESS/
 - **2D Slitless Modeling**: [2D Slitless Spectroscopy Guide](docs/SLITLESS2D_GUIDE.md) · [2D Technical Reports Archive (v2–v7)](docs/slitless2d_reports/README.md)
 - **Physics & Data Formats**: [Scientific Models & Assumptions](docs/SCIENCE_MODELS.md) · [CSST Instrument Reference](docs/INSTRUMENT_MODEL_251106917.md) · [MGE Morphology Guide](docs/MGE_MODELS.md) · [HDF5 Output Layout](docs/OUTPUT_LAYOUT.md) · [Desktop Viewer](docs/VIEWER.md)
 - **HPC / Cluster Workflows**: [Gravity PBS Guide](scripts/gravity/README.md) · [Large-Scale Catalogue Arrays](scripts/gravity/ARRAY.md)
-- **Release & Licensing**: [Release Notes v1.0.0](docs/RELEASE_NOTES_v1.0.0.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE) · [Resource Notice](RESOURCE_NOTICE.md)
+- **Release & Licensing**: [Release Notes v1.1.0](docs/RELEASE_NOTES_v1.1.0.md) · [Release Notes v1.0.0](docs/RELEASE_NOTES_v1.0.0.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE) · [Resource Notice](RESOURCE_NOTICE.md)
 
 ---
 
