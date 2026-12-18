@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import resource
 import shlex
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 
@@ -366,7 +367,7 @@ def worker(task, survey, args, stage):
     config.update(overrides(survey))
     config["line_detection"]["noisy_snr_threshold"] = args.snr_threshold
     options = dict(apply_photometric=True, apply_el_detect=True, apply_morphology_effect=True)
-    with TemporaryDirectory(dir=stage, prefix=".chunk-") as tmp:
+    with TemporaryDirectory(prefix="cess_chunk_", ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / f"{survey}_{offset:08d}.hdf5"
         data = gather(path, j, rows, w, dest)
         with open(os.devnull, "w") as sink, redirect_stdout(sink):
@@ -378,7 +379,7 @@ def worker(task, survey, args, stage):
         data = extract(product, data, config["line_detection"]["match_tolerance_fwhm"])
         raw_bytes = product.stat().st_size
         if args.keep_spectra:
-            product.rename(stage / (args.prefix + "_spectra") / product.name)
+            shutil.move(str(product), str(stage / (args.prefix + "_spectra") / product.name))
         else:
             product.unlink()
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (
@@ -874,7 +875,7 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     if any(x.name.startswith(args.prefix + "_") for x in out.iterdir()):
         p.error("Choose an unused output prefix")
-    with TemporaryDirectory(dir=out, prefix=".staging-") as tmp:
+    with TemporaryDirectory(dir=out, prefix=".staging-", ignore_cleanup_errors=True) as tmp:
         stage = Path(tmp)
         run(args, stage, paths)
         for path in sorted(stage.iterdir(), key=lambda x: x.suffix == ".json"):
