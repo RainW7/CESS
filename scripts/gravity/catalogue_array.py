@@ -138,9 +138,25 @@ def walltime(value):
 
 
 def check_catalogue_metadata(path, rows):
-    """Check source alignment by shape, allowing invalid numerical source rows."""
+    """Check source alignment by shape for both legacy BayeSED and ModernCatalogAdapter HDF5."""
     import h5py
     with h5py.File(path, "r") as handle:
+        if "catalog" in handle and "sed" in handle:
+            catalog, sed = handle["catalog"], handle["sed"]
+            id_key = "ID" if "ID" in catalog else ("TARGETID" if "TARGETID" in catalog else None)
+            require(id_key is not None and catalog[id_key].shape == (rows,),
+                    "ID/TARGETID must be one-dimensional: " + str(path))
+            require("z" in catalog and catalog["z"].shape == (rows,),
+                    "Unaligned redshifts: " + str(path))
+            require("continuum_wavelength_rest_aa" in sed and sed["continuum_wavelength_rest_aa"].ndim == 1,
+                    "Wavelength grid must be one-dimensional: " + str(path))
+            require("continuum_basis" in sed and sed["continuum_basis"].ndim == 2 and
+                    sed["continuum_basis"].shape[1] == len(sed["continuum_wavelength_rest_aa"]),
+                    "Unaligned continuum_basis: " + str(path))
+            require("continuum_coeffs" in sed and sed["continuum_coeffs"].shape ==
+                    (rows, sed["continuum_basis"].shape[0]),
+                    "Unaligned continuum_coeffs: " + str(path))
+            return
         require(handle["ID"].shape == (rows,), "ID must be one-dimensional: " + str(path))
         require("parameters" in handle and handle["parameters"].ndim == 2 and
                 handle["parameters"].shape[0] == rows, "Unaligned parameters: " + str(path))
@@ -193,10 +209,14 @@ def prepare(args):
     install_source(repo)
     from cess.cli.main import build_jobs, discover_inputs
     from cess.config.loader import DEFAULT_CONFIG_PATH, load_config
+    from cess.resources import preset_config_path
     inputs = discover_inputs(args.input)
     # Capture an explicit, fully resolved configuration. No environment-only
     # configuration selection and no paths relative to the submission cwd.
-    config = {key: value for key, value in load_config(args.config or DEFAULT_CONFIG_PATH).items()
+    config_source = args.config if args.config else (
+        preset_config_path(args.preset) if args.preset else DEFAULT_CONFIG_PATH
+    )
+    config = {key: value for key, value in load_config(config_source).items()
               if not key.startswith("_")}
     config.update(input_path=str(inputs[0].parent), output_path=str(output),
                   el_input_path=str(inputs[0].parent), el_output_path=str(output))
@@ -240,6 +260,11 @@ def prepare(args):
             path = Path(value)
             require(path.is_file(), "Missing CESS resource: " + str(path))
             resources[str(path)] = sha256(path)
+        elif name not in RUNTIME_PATHS and name.endswith("_paths") and isinstance(value, (list, tuple)):
+            for item in value:
+                path = Path(item)
+                require(path.is_file(), "Missing CESS resource: " + str(path))
+                resources[str(path)] = sha256(path)
     # All inventory/resource checks precede any creation of the campaign.
     run_dir.mkdir(parents=True, exist_ok=False)
     for directory in ("pbs_logs", "logs", "status", "manifests"):
@@ -475,7 +500,10 @@ def parser():
     prepare_parser.add_argument("--run-dir", type=Path, required=True, help="New absolute campaign directory")
     prepare_parser.add_argument("-o", "--output", type=Path, help="New output directory (default RUN/products)")
     prepare_parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
-    prepare_parser.add_argument("--config", type=Path, help="Instrument JSON; default is bundled configuration")
+    config_group = prepare_parser.add_mutually_exclusive_group()
+    config_group.add_argument("--config", type=Path, help="Instrument JSON; default is bundled configuration")
+    config_group.add_argument("--preset", choices=("csst_1d_v11", "legacy_v10"),
+                              help="Bundled CESS preset JSON (e.g. csst_1d_v11)")
     prepare_parser.add_argument("--seed", type=int, default=1214)
     for group, memory, duration in (("mzls", 16, "12:00:00"), ("decals", 48, "24:00:00")):
         prepare_parser.add_argument("--expected-" + group, type=int, default=1385)

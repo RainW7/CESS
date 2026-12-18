@@ -401,3 +401,41 @@ def test_termination_records_interruption_and_stops_the_payload(tmp_path):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate(timeout=5)
+
+
+def test_modern_catalog_adapter_and_csst_1d_v11_preset(tmp_path):
+    import numpy as np
+
+    inputs = tmp_path / "modern_inputs"
+    inputs.mkdir()
+    wave = np.linspace(900.0, 14000.0, 401)
+    for name, n in (("seedcat2_0420_0_MzLS_modern.hdf5", 3), ("seedcat2_0420_0_DECaLS_modern.hdf5", 2)):
+        with h5py.File(inputs / name, "w") as handle:
+            cat = handle.create_group("catalog")
+            cat["ID"] = np.arange(100, 100 + n, dtype="i8")
+            cat["z"] = np.linspace(0.15, 0.35, n)
+            cat["log_mstar"] = np.full(n, 10.0)
+            cat["log_sfr"] = np.full(n, 0.2)
+            cat["SHAPE_R"] = np.full(n, 0.45)
+            cat["SERSIC"] = np.full(n, 1.0)
+            cat["SHAPE_E1"] = np.full(n, 0.1)
+            cat["SHAPE_E2"] = np.zeros(n)
+            cat["TYPE"] = np.array([b"EXP"] * n)
+            sed = handle.create_group("sed")
+            sed["continuum_wavelength_rest_aa"] = wave
+            sed["continuum_basis"] = np.ones((2, len(wave)), dtype="f4")
+            sed["continuum_coeffs"] = np.full((n, 2), 10.0, dtype="f4")
+            lines = sed.create_group("emission_lines")
+            lines["source_row"] = np.arange(n, dtype="i8")
+            lines["wave_rest_aa"] = np.full(n, 6562.81)
+            lines["flux_cgs"] = np.full(n, 5e-15)
+            lines["sigma_kms"] = np.full(n, 45.0)
+    run, plan = prepare(tmp_path, inputs, None, "--preset", "csst_1d_v11")
+    assert plan["groups"]["MzLS"]["jobs"][0]["rows"] == 3
+    assert plan["groups"]["DECaLS"]["jobs"][0]["rows"] == 2
+    frozen_cfg = json.loads((run / "config.json").read_text())
+    assert frozen_cfg["line_detection_model"] == "matched_filter_snr"
+    assert any("GU1.Throughput.-2st.fits" in p for p in plan["resource_hashes"])
+    dry = run_driver(tmp_path, "run", "--plan", run / "plan.json",
+                     "--group", "MzLS", "--index", "1", "--dry-run")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
