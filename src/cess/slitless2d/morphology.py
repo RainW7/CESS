@@ -166,8 +166,8 @@ class ClumpSpec:
             and not 0 < self.re_pixel < np.inf
         ):
             raise ValueError('clump sizes must be positive and finite')
-        if not 0.5 <= self.n <= 8 or not 0 < self.axis_ratio <= 1:
-            raise ValueError('clump requires 0.5 <= n <= 8 and 0 < axis_ratio <= 1')
+        if not 0.2 <= self.n <= 8 or not 0 < self.axis_ratio <= 1:
+            raise ValueError('clump requires 0.2 <= n <= 8 and 0 < axis_ratio <= 1')
         if not abs(self.delta_v_km_s) < 0.05 * C_KMS:
             raise ValueError('clump velocity offset must be below 0.05c in magnitude')
         if self.sigma_v_km_s is not None and not 0 <= self.sigma_v_km_s < 0.05 * C_KMS:
@@ -442,8 +442,9 @@ def effective_single_sersic(spec: BulgeDiskSpec) -> Sersic:
     def concentration(index):
         return (gammaincinv(2 * index, 0.8) / gammaincinv(2 * index, 0.2)) ** index
 
-    target = np.clip(radius(0.8) / radius(0.2), concentration(0.5), concentration(6.0))
-    index = brentq(lambda i: concentration(i) - target, 0.5, 6.0)
+    lower = .2 if min(n) < .5 else .5
+    target = np.clip(radius(0.8) / radius(0.2), concentration(lower), concentration(6.0))
+    index = brentq(lambda i: concentration(i) - target, lower, 6.0)
     return Sersic(radius(0.5), index, (1 - bt) * disk.axis_ratio + bt * bulge.axis_ratio, disk.pa_deg)
 
 

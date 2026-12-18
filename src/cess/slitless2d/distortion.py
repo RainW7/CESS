@@ -26,6 +26,8 @@ from numpy.polynomial import polynomial as poly
 from .models import LinearGeometry, _field
 
 __all__ = [
+    "DistortionResidualSpec", "measure_nominal_distortion_residuals",
+    "nominal_distortion_perturbation", "stress_test_distortion_perturbation",
     "CSSTChipGeometry", "load_chip_geometry", "CSSTFieldDistortion",
     "PolynomialGeometry", "load_polynomial_geometry",
 ]
@@ -832,3 +834,148 @@ def load_polynomial_geometry(config_path, beam, source_xy, *,
     lo, hi = _pair(numbers(f"BEAM{beam}"), f"BEAM{beam}")
     return PolynomialGeometry(trace, dispersion, evaluate(f"XOFF_{beam}"), evaluate(f"YOFF_{beam}"),
                               (lo - 0.5, hi - 0.5), provenance, _trace_matrix=matrix)
+
+
+@dataclass(frozen=True)
+class DistortionResidualSpec:
+    """Equal-weight chip, stamp and stencil statistics in local detector axes."""
+
+    regime: str
+    source: str
+    chip_ids: tuple[int, ...]
+    wave_index: int
+    patch_half_pix: float
+    post_affine_rms_dx_pix: float
+    post_affine_rms_dy_pix: float
+    post_affine_max_dxy_pix: float
+    residual_jacobian_offdiag_rms: float
+    residual_jacobian_offdiag_max: float
+    residual_shear_rms: float
+    residual_shear_max: float
+    chip_residual_dxy_rms_pix: float
+    provenance: dict
+
+    @property
+    def post_affine_rms_dxy_pix(self):
+        return math.hypot(self.post_affine_rms_dx_pix, self.post_affine_rms_dy_pix)
+
+
+def _stamp_offsets(half):
+    axis = np.linspace(-half, half, 5)
+    return np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+
+
+def _stamp_centers(model, n, half):
+    # Both the incident global and the mapped residual spline have finite support.
+    # Retreat from the rim if even one stencil point would require extrapolation.
+    size = np.array([model.chip.npix_x, model.chip.npix_y]) - 1.
+    offsets = _stamp_offsets(half)
+    plane = model._planes[model.default_wave_index]
+    if plane.residual is None:
+        raise ValueError("nominal_v2 requires a chip residual spline")
+    for margin in np.arange(0., size.min()/2-half, 100.):
+        axes = [np.linspace(half+margin, length-half-margin, n+2)[1:-1] for length in size]
+        centers = np.stack(np.meshgrid(*axes), axis=-1).reshape(-1, 2)
+        fp = _points(*model.chip.local_to_fp(*_xy(centers[:, None]+offsets)))
+        g, r = plane.global_map, plane.residual
+        if np.all((fp > g.lower) & (fp < g.upper)):
+            mapped = g.evaluate(fp)
+            if np.all((mapped > r.lower) & (mapped < r.upper)):
+                return centers
+    raise ValueError("stamp cannot fit inside both interpolation domains")
+
+
+def _stamp_residuals(model, centers, half):
+    offsets = _stamp_offsets(half)
+    x, y = _xy(centers[:, None]+offsets)
+    xy = _points(*model.local_to_distorted_local(x, y))
+    design = np.column_stack((np.ones(len(offsets)), offsets))
+    # Subtract the center before projecting out translation and linear terms.
+    relative = xy - xy[:, len(offsets)//2, None, :]
+    residual = relative - design @ (np.linalg.pinv(design) @ relative)
+    j0 = model._local_jacobian(*_xy(centers), None, None)
+    j = model._local_jacobian(x, y, None, None) @ np.linalg.inv(j0)[:, None]
+    shear = np.hypot(j[..., 1, 1]-j[..., 0, 0], j[..., 0, 1]+j[..., 1, 0])
+    shear /= np.trace(j, axis1=-2, axis2=-1)
+    return residual, j-np.eye(2), shear
+
+
+def measure_nominal_distortion_residuals(chip_ids=None, *, n_grid=9, wave_index=1,
+                                          patch_half_pix=50., model_path=None) -> DistortionResidualSpec:
+    """Measure local curvature on 5x5 stamps and chip residuals at stamp centers.
+
+    Off-diagonal RMS pools both entries. Shear uses the MSC convention on
+    I + J_res. The chip spline displacement is measured separately from
+    post-affine residuals. Only supply trusted simulator pickles.
+    """
+    ids = (1, 2, 5, 10, 21, 26, 29, 30) if chip_ids is None else tuple(
+        _integer(i, "chip_id") for i in chip_ids)
+    n = _integer(n_grid, "n_grid")
+    half = float(patch_half_pix)
+    if not ids or len(set(ids)) != len(ids) or n < 1 or not 0 < half < np.inf:
+        raise ValueError("require unique chips, positive n_grid and finite positive patch_half_pix")
+    path = _MODELS / "FieldDistModel_v2.0.pickle" if model_path is None else model_path
+    stamps, chip_offsets, bounds = [], [], {}
+    for chip in ids:
+        kw = dict(model_path=path, strict_bounds=True, default_wave_index=wave_index)
+        model = CSSTFieldDistortion(chip, **kw)
+        global_only = CSSTFieldDistortion(chip, use_residual=False, **kw)
+        centers = _stamp_centers(model, n, half)
+        bounds[str(chip)] = centers[[0, -1]].tolist()
+        stamps.append(_stamp_residuals(model, centers, half))
+        xy = _xy(centers)
+        chip_offsets.append(_points(*model.local_to_distorted_local(*xy))
+                            - _points(*global_only.local_to_distorted_local(*xy)))
+    residual, jac, shear = map(np.concatenate, zip(*stamps))
+    off = jac[..., [0, 1], [1, 0]]
+    info = model.provenance()
+    provenance = {k: info[k] for k in ("model_path", "model_sha256", "chip_json_path", "chip_json_sha256")}
+    provenance.update(n_grid=n, stencil_size=5, center_bounds_xy=bounds, strict_bounds=True)
+
+    def rms(a):
+        return float(np.sqrt(np.mean(np.square(a))))
+
+    return DistortionResidualSpec(
+        regime="nominal_v2", source=model.model_path.name, chip_ids=ids,
+        wave_index=model.default_wave_index, patch_half_pix=half,
+        post_affine_rms_dx_pix=rms(residual[..., 0]), post_affine_rms_dy_pix=rms(residual[..., 1]),
+        post_affine_max_dxy_pix=float(np.linalg.norm(residual, axis=-1).max()),
+        residual_jacobian_offdiag_rms=rms(off), residual_jacobian_offdiag_max=float(np.abs(off).max()),
+        residual_shear_rms=rms(shear), residual_shear_max=float(shear.max()),
+        chip_residual_dxy_rms_pix=rms(np.linalg.norm(chip_offsets, axis=-1)), provenance=provenance)
+
+
+def nominal_distortion_perturbation(*, chip_id=1, rng=None, wave_index=1, n_grid=9,
+                                    patch_half_pix=50., spec=None) -> dict:
+    """Resample one measured stencil point, preserving position/Jacobian correlations."""
+    if spec is None:
+        spec = measure_nominal_distortion_residuals((chip_id,), n_grid=n_grid,
+                                                    wave_index=wave_index, patch_half_pix=patch_half_pix)
+    if spec.regime != "nominal_v2" or chip_id not in spec.chip_ids:
+        raise ValueError("require a nominal_v2 spec covering chip_id")
+    info = spec.provenance
+    model = CSSTFieldDistortion(chip_id, model_path=info["model_path"], strict_bounds=True,
+                                default_wave_index=spec.wave_index)
+    if model._model_hash != info["model_sha256"] or model._chip_hash != info["chip_json_sha256"]:
+        raise ValueError("distortion calibration differs from measured spec")
+    rng = np.random.default_rng(rng)
+    n = info["n_grid"]
+    axes = np.linspace(*info["center_bounds_xy"][str(chip_id)], n, axis=1)
+    center = axes[np.arange(2), rng.integers(n, size=2)]
+    residual, jac, shear = _stamp_residuals(model, center[None], spec.patch_half_pix)
+    k = rng.integers(shear.shape[1])
+    dx, dy = residual[0, k]
+    return dict(regime=spec.regime, dx_pix=float(dx), dy_pix=float(dy),
+                j_residual=jac[0, k], gamma=float(shear[0, k]), spec=spec)
+
+
+def stress_test_distortion_perturbation(*, gamma, dx_pix=0., dy_pix=0., shear_pa_deg=0.,
+                                        label="tolerance_stress_test") -> dict:
+    """Explicit tolerance shear, with spin-2 phase in the MSC g1,g2 convention."""
+    gamma, dx, dy, pa = map(float, _finite([gamma, dx_pix, dy_pix, shear_pa_deg], "perturbation"))
+    if gamma < 0:
+        raise ValueError("gamma must be nonnegative")
+    phase = math.radians(pa % 180)*2
+    g1, g2 = gamma*math.cos(phase), gamma*math.sin(phase)
+    return dict(regime="stress_test", label=label, dx_pix=dx, dy_pix=dy,
+                j_residual=np.array([[-g1, -g2], [-g2, g1]]), gamma=gamma, shear_pa_deg=pa)

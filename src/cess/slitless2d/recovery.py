@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .diagnostics import detect_multimodal_profile, sign_aligned_velocity_error
 from .source import Component, Rotation, Sampling, render_component
 
 
@@ -221,7 +222,13 @@ def score_recovery(result, *, truth_vproj_km_s, truth_rt_pixel,
                  abs(result['vproj_km_s']-truth_vproj_km_s)<=velocity_tolerance_km_s)
     shape_ok=(numerical and not result['velocity_boundary'] and not result['rt_boundary']
               and not result['rt_interval_touches_edge'] and rms<=curve_rms_tolerance_km_s)
+    multi = detect_multimodal_profile(
+        result['velocity_grid'], result['velocity_profile_chi2'],
+        interval_delta=result.get('interval_delta', 3.841459)) if 'velocity_grid' in result else None
     return {'numerical_fit_ok':numerical,'detected_rotation':bool(detected),
+        'multimodal': multi,
+        'sign_aligned_velocity_error_km_s': float(sign_aligned_velocity_error(
+            result['vproj_km_s'], truth_vproj_km_s)) if numerical and truth_vproj_km_s != 0 else None,
         'velocity_recovered':bool(velocity_ok),'curve_recovered':bool(shape_ok),
         'joint_velocity_success':bool(detected and velocity_ok and truth_vproj_km_s!=0),
         'joint_curve_success':bool(detected and shape_ok and truth_vproj_km_s!=0),

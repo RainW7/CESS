@@ -8,7 +8,6 @@ from pathlib import Path
 import h5py
 import numpy as np
 from astropy import units as u
-from astropy.cosmology import FlatLambdaCDM
 from scipy.stats import median_abs_deviation
 
 from cess.io.parameters import read_parameter_table
@@ -63,6 +62,8 @@ def cosmo_distances_mpc(z: float | np.ndarray, *, H0: float = 70.0, Om: float = 
     H0, Om = _scalar(H0, 'H0'), _scalar(Om, 'Om')
     if not np.isfinite(z).all() or (z < 0).any() or H0 <= 0 or not 0 <= Om <= 1:
         raise ValueError('require finite z >= 0, H0 > 0 and 0 <= Om <= 1')
+    from astropy.cosmology import FlatLambdaCDM
+
     cosmo = FlatLambdaCDM(H0=H0, Om0=Om, Tcmb0=0.)
     distance = cosmo.luminosity_distance(z).to_value(u.Mpc)
     scale = cosmo.kpc_proper_per_arcmin(z).to_value(u.kpc / u.arcsec)
@@ -74,6 +75,7 @@ def assign_tully_fisher_kinematics(
     scatter_dex: float = 0.07, q0: float = 0.20, rt_over_re: float = 0.60,
     sigma_v_z0_km_s: float = 25.0, sigma_v_z_slope_km_s: float = 20.0,
     vmax_bounds_km_s: tuple[float, float] = (35.0, 400.0),
+    tractor_type=None, decouple_round_types: bool = True,
 ) -> dict:
     """Assign an arctan rotation curve and gas dispersion to broadcastable disk arrays.
 
@@ -81,8 +83,12 @@ def assign_tully_fisher_kinematics(
     a mass pivot of 10. q0 is the intrinsic oblate thickness. The dispersion
     law uses redshift clipped to [0, 3]. Pass a NumPy Generator or seed for
     reproducible intrinsic scatter. All returned speeds are in km/s.
+    With tractor_type, REX and PSF rows use independent isotropic inclinations
+    by default. The reported kinematic axis ratio includes intrinsic thickness.
     """
     mass, q, z = np.broadcast_arrays(*[np.asarray(x, float) for x in (log_mstar, axis_ratio, redshift)])
+    if tractor_type is not None:
+        mass, q, z, types = np.broadcast_arrays(mass, q, z, np.asarray(tractor_type, str))
     if not all(np.isfinite(x).all() for x in (mass, q, z)) or ((q < 0) | (q > 1)).any():
         raise ValueError('disk inputs must be finite with 0 <= axis_ratio <= 1')
     alpha_tf, beta_tf = _scalar(alpha_tf, 'alpha_tf'), _scalar(beta_tf, 'beta_tf')
@@ -96,17 +102,25 @@ def assign_tully_fisher_kinematics(
     if min(sigma0, sigma0 + 3.0 * slope) < 0:
         raise ValueError('gas dispersion must be nonnegative over 0 <= z <= 3')
 
+    generator = np.random.default_rng(rng) if scatter_dex or tractor_type is not None else None
     logv = alpha_tf + beta_tf * (mass - 10.)
     if scatter_dex:
-        logv = logv + np.random.default_rng(rng).normal(0., scatter_dex, size=mass.shape)
+        logv = logv + generator.normal(0., scatter_dex, size=mass.shape)
     speed = np.clip(10. ** np.clip(logv, np.log10(vmin), np.log10(vmax)), vmin, vmax)
     cos2 = np.clip((q**2 - q0**2) / (1. - q0**2), 0., 1.)
+    extra = {}
+    if tractor_type is not None:
+        mask = np.asarray(np.isin(np.char.upper(np.char.strip(types)), ['REX', 'PSF']) & decouple_round_types)
+        cos2 = np.asarray(cos2)
+        cos2[mask] = generator.uniform(size=int(mask.sum()))**2
+        extra = dict(inclination_decoupled=mask,
+                     kinematic_axis_ratio=np.asarray(np.sqrt(cos2 + q0**2*(1.-cos2))))
     sin_i = np.sqrt(1. - cos2)
     v2re = (2. / np.pi) * speed * np.arctan(2. / rt_over_re)
     return dict(vmax_km_s=speed, inclination_deg=np.degrees(np.arccos(np.sqrt(cos2))),
                 sin_i=sin_i, vproj_km_s=speed * sin_i, v2re_true_km_s=v2re,
                 v2re_proj_km_s=v2re * sin_i, sigma_v_km_s=sigma0 + slope * np.clip(z, 0., 3.),
-                rt_over_re=np.full(mass.shape, rt_over_re))
+                rt_over_re=np.full(mass.shape, rt_over_re), **extra)
 
 
 @dataclass

@@ -38,9 +38,9 @@ class Sersic:
 
     def __post_init__(self):
         if (not np.isfinite(list(asdict(self).values())).all() or
-                self.re_pixel <= 0 or not 0.5 <= self.n <= 8 or
+                self.re_pixel <= 0 or not 0.2 <= self.n <= 8 or
                 not 0 < self.axis_ratio <= 1):
-            raise ValueError('Sersic requires Re>0, 0.5<=n<=8, 0<q<=1 and finite PA')
+            raise ValueError('Sersic requires Re>0, 0.2<=n<=8, 0<q<=1 and finite PA')
 
 
 ROTATION_PROFILES = ('arctan', 'tanh', 'exponential', 'isothermal')
@@ -88,6 +88,14 @@ class Rotation:
         if self.profile == 'exponential':
             return self.vmax_km_s * (1.0 - np.exp(-x))
         return self.vmax_km_s * x / np.sqrt(1.0 + x * x)
+
+
+def validate_morphology_kinematics_consistency(morphology, rotation, *, allow_decoupled=False):
+    """Require explicit consent for appreciable projected rotation of a round source."""
+    if rotation is not None and not allow_decoupled and morphology.axis_ratio >= .999:
+        projected = rotation.vmax_km_s * math.sin(math.radians(rotation.inclination_deg))
+        if abs(projected) > 10.:
+            raise ValueError('Round morphology with projected rotation >10 km/s requires allow_decoupled=True')
 
 
 @dataclass(frozen=True)
@@ -157,6 +165,17 @@ class Sampling:
 def _radial_quadrature(n, re, cutoff_re, order):
     b = gammaincinv(2*n, .5)
     tmax = b*cutoff_re**(1/n)
+    if n < .5:
+        # At n=.2 and cutoff=8, tmax exceeds 4700. Integrate in r/Re
+        # instead to resolve the luminous core and avoid a singular t weight.
+        limit = min(cutoff_re, (gammaincinv(2*n, 1.-1e-14)/b)**n)
+        nodes, weights = np.polynomial.legendre.leggauss(max(32, order))
+        u = .5 * limit * (nodes + 1.)
+        radial = weights * (.5 * limit) * u * np.exp(
+            2*n*np.log(b) - gammaln(2*n) - np.log(n) - b*u**(1/n))
+        enclosed = float(gammainc(2*n, tmax))
+        radial *= enclosed / radial.sum()
+        return re*u, radial, enclosed
     nodes, weights = roots_jacobi(order, 0.0, 2*n - 1.0)
     t = 0.5 * tmax * (nodes + 1.0)
     log_pref = 2*n * np.log(0.5 * tmax) - gammaln(2*n)
@@ -728,6 +747,13 @@ LINE_COMPLEX_TEMPLATES = {
         (6562.80, 1.0, 'Halpha'),
         (6583.45, 2.96 / 3.96, 'NII_6583'),
     ),
+    'Halpha_NII_SII': (
+        (6548.05, 1.0 / 3.96, 'NII_6548'),
+        (6562.80, 1.0, 'Halpha'),
+        (6583.45, 2.96 / 3.96, 'NII_6583'),
+        (6716.44, .30 * 1.2 / 2.2, 'SII_6716'),
+        (6730.82, .30 / 2.2, 'SII_6731'),
+    ),
     'OIII_Hbeta': (
         (4861.33, 0.35, 'Hbeta'),
         (4958.91, 1.0 / 3.98, 'OIII_4959'),
@@ -740,6 +766,13 @@ LINE_COMPLEX_TEMPLATES = {
 }
 
 
+def line_complex_specs(complex_name, redshift, *, nii_to_ha=.35, sii_to_ha=.30,
+                       sii_doublet_ratio=1.2, oiii_to_hb=3.):
+    """Observed wavelengths (Å), primary-relative fluxes and names, including zero-flux lines."""
+    specs = _line_specs(complex_name, redshift, 1., nii_to_ha, sii_to_ha, sii_doublet_ratio, oiii_to_hb)
+    return tuple(zip(*specs))
+
+
 def make_line_complex_components(
     morphology,
     *,
@@ -747,6 +780,8 @@ def make_line_complex_components(
     primary_flux_erg_cm2_s,
     complex_name='Halpha_NII',
     nii_to_ha=0.35,
+    sii_to_ha=0.30,
+    sii_doublet_ratio=1.2,
     oiii_to_hb=3.0,
     rotation=None,
     sigma_v_km_s=30.0,
@@ -759,6 +794,23 @@ def make_line_complex_components(
     For ``OIII_Hbeta``, ``primary_flux_erg_cm2_s`` is the [O III] 5007 flux,
     F(4959) = F(5007) / 2.98, and F(Hbeta) = F(5007) / oiii_to_hb.
     """
+    specs = _line_specs(complex_name, redshift, primary_flux_erg_cm2_s, nii_to_ha,
+                        sii_to_ha, sii_doublet_ratio, oiii_to_hb)
+    return tuple(
+        Component(
+            morphology=morphology,
+            spectrum=EmissionLine(w_obs, flux),
+            rotation=rotation,
+            sigma_v_km_s=float(sigma_v_km_s),
+            name=name,
+        )
+        for w_obs, flux, name in specs
+        if flux > 0
+    )
+
+
+def _line_specs(complex_name, redshift, primary_flux_erg_cm2_s, nii_to_ha,
+                sii_to_ha, sii_doublet_ratio, oiii_to_hb):
     if not np.isfinite(redshift) or redshift < 0:
         raise ValueError('redshift must be finite and nonnegative')
     if not np.isfinite(primary_flux_erg_cm2_s) or primary_flux_erg_cm2_s < 0:
@@ -766,7 +818,7 @@ def make_line_complex_components(
     z1 = 1.0 + float(redshift)
     if complex_name == 'Halpha':
         specs = [(6562.80, float(primary_flux_erg_cm2_s), 'Halpha')]
-    elif complex_name == 'Halpha_NII':
+    elif complex_name in ('Halpha_NII', 'Halpha_NII_SII'):
         if nii_to_ha < 0 or not np.isfinite(nii_to_ha):
             raise ValueError('nii_to_ha must be finite and nonnegative')
         f_ha = float(primary_flux_erg_cm2_s)
@@ -776,6 +828,12 @@ def make_line_complex_components(
             (6562.80, f_ha, 'Halpha'),
             (6583.45, f_nii_tot * 2.96 / 3.96, 'NII_6583'),
         ]
+        if complex_name == 'Halpha_NII_SII':
+            if not np.isfinite([sii_to_ha, sii_doublet_ratio]).all() or sii_to_ha < 0 or sii_doublet_ratio <= 0:
+                raise ValueError('require finite sii_to_ha >= 0 and sii_doublet_ratio > 0')
+            f6731 = f_ha * sii_to_ha / (1. + sii_doublet_ratio)
+            specs.extend([(6716.44, f6731*sii_doublet_ratio, 'SII_6716'),
+                          (6730.82, f6731, 'SII_6731')])
     elif complex_name == 'OIII_Hbeta':
         if oiii_to_hb <= 0 or not np.isfinite(oiii_to_hb):
             raise ValueError('oiii_to_hb must be finite and positive')
@@ -793,17 +851,7 @@ def make_line_complex_components(
         ]
     else:
         raise ValueError(f'Unknown complex_name {complex_name!r}')
-    return tuple(
-        Component(
-            morphology=morphology,
-            spectrum=EmissionLine(w_rest * z1, flux),
-            rotation=rotation,
-            sigma_v_km_s=float(sigma_v_km_s),
-            name=name,
-        )
-        for w_rest, flux, name in specs
-        if flux > 0
-    )
+    return [(wave*z1, flux, name) for wave, flux, name in specs]
 
 
 def render_component_subset(component, response, optics, geometry, *, source_xy,

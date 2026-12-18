@@ -33,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .catalog_link import link_product
+from .catalog_link import link_product, parse_tractor_morphology
 from .models import Response, Spectrum, sha256
 from .observation import Galaxy, render_observation
 from .orders import DualGratingInwardDispersion, InwardDispersion, load_legacy_orders
@@ -447,6 +447,8 @@ def simulate_parametric_galaxy(
     inclination_deg=60.0,
     vmax_km_s=200.0,
     rt_over_re=0.6,
+    rt_pixel: float | None = None,
+    rt_reference: str = 'star',
     rotation_profile='arctan',
     v_sys_km_s=0.0,
     sigma_v_km_s=35.0,
@@ -456,6 +458,10 @@ def simulate_parametric_galaxy(
     line_flux_erg_cm2_s=None,
     rest_ew_A=80.0,
     nii_to_ha=0.35,
+    sii_to_ha=0.30,
+    sii_doublet_ratio=1.2,
+    balmer_absorption_ew_rest_A: float = 0.0,
+    balmer_absorption_sigma_v_km_s: float = 120.0,
     oiii_to_hb=3.0,
     gas_re_scale=1.0,
     gas_pa_offset_deg=0.0,
@@ -479,6 +485,10 @@ def simulate_parametric_galaxy(
     sized canvas bracketing all requested orders, returning ``(scene, order_images,
     provenance, preset_obj)``.
     """
+    if rt_reference not in ('star', 'gas'):
+        raise ValueError("rt_reference must be 'star' or 'gas'")
+    if not np.isfinite(balmer_absorption_ew_rest_A) or balmer_absorption_ew_rest_A < 0:
+        raise ValueError('Balmer absorption EW must be finite and nonnegative')
     if adaptive_spatial:
         sampling = replace(sampling, adaptive_spatial=True)
     inst = get_csst_preset(
@@ -511,21 +521,48 @@ def simulate_parametric_galaxy(
         cont_spec = continuum_spectrum
         fnu_ujy = None
 
+    unabsorbed = cont_spec
+    if balmer_absorption_ew_rest_A > 0:
+        rest = {'Halpha': 6562.80, 'Halpha_NII': 6562.80, 'Halpha_NII_SII': 6562.80,
+                'OIII_Hbeta': 4861.33}.get(line_complex)
+        if rest is None:
+            raise ValueError('Balmer absorption requires an Halpha or Hbeta complex')
+        sigma = balmer_absorption_sigma_v_km_s
+        if not np.isfinite(sigma) or sigma <= 0:
+            raise ValueError('Balmer absorption velocity width must be positive and finite')
+        stretch = (1.+redshift)*(1.+v_sys_km_s/C_KMS)
+        center = rest*stretch
+        width = center*sigma/C_KMS
+        # A Gaussian absorption cannot remove more than the local continuum.
+        max_ew = math.sqrt(2.*math.pi)*width/stretch
+        depth = min(1., balmer_absorption_ew_rest_A/max_ew)
+        knots = center + np.linspace(-8., 8., 129)*width
+        lo, hi = cont_spec.wave_A[[0, -1]]
+        wave = np.unique(np.r_[cont_spec.wave_A, knots[(knots > lo) & (knots < hi)]])
+        flux = np.interp(wave, cont_spec.wave_A, cont_spec.fnu_ujy)
+        flux *= 1.-depth*np.exp(-.5*((wave-center)/width)**2)
+        cont_spec = Spectrum(wave, flux, dict(cont_spec.provenance,
+            balmer_absorption_center_A=center, balmer_absorption_ew_rest_A=depth*max_ew,
+            balmer_absorption_sigma_v_km_s=sigma))
+
     components = [Component(morphology=morph_star, spectrum=cont_spec, rotation=None, sigma_v_km_s=0.0, name='continuum')]
 
     # Emission line complex with rotation
     if line_complex is not None:
-        primary_rest = {'Halpha': 6562.80, 'Halpha_NII': 6562.80, 'OIII_Hbeta': 5006.84, 'OII': 3727.4}[line_complex]
+        primary_rest = {'Halpha': 6562.80, 'Halpha_NII': 6562.80, 'Halpha_NII_SII': 6562.80, 'OIII_Hbeta': 5006.84, 'OII': 3727.4}[line_complex]
         wave_obs = primary_rest * (1.0 + float(redshift))
         if line_flux_erg_cm2_s is None:
             # F_line = f_lambda * EW_obs = (c / lambda^2) * f_nu * EW_rest * (1 + z)
-            fnu_line = fnu_ujy if fnu_ujy is not None else float(np.interp(wave_obs, cont_spec.wave_A, cont_spec.fnu_ujy))
+            fnu_line = fnu_ujy if fnu_ujy is not None else float(np.interp(wave_obs, unabsorbed.wave_A, unabsorbed.fnu_ujy))
             f_line = fnu_line * 1e-29 * (2.99792458e18 / wave_obs ** 2) * float(rest_ew_A) * (1.0 + float(redshift))
         else:
             f_line = float(line_flux_erg_cm2_s)
+        if rt_pixel is None:
+            reference = morph_star if rt_reference == 'star' else morph_gas
+            rt_pixel = max(0.25, reference.re_pixel * float(rt_over_re))
         rot = Rotation(
             vmax_km_s=float(vmax_km_s),
-            rt_pixel=max(0.25, re_pix * float(rt_over_re)),
+            rt_pixel=float(rt_pixel),
             inclination_deg=float(inclination_deg),
             systemic_velocity_km_s=float(v_sys_km_s),
             profile=rotation_profile,
@@ -536,6 +573,8 @@ def simulate_parametric_galaxy(
             primary_flux_erg_cm2_s=f_line,
             complex_name=line_complex,
             nii_to_ha=nii_to_ha,
+            sii_to_ha=sii_to_ha,
+            sii_doublet_ratio=sii_doublet_ratio,
             oiii_to_hb=oiii_to_hb,
             rotation=rot,
             sigma_v_km_s=sigma_v_km_s,
@@ -561,6 +600,9 @@ def simulate_parametric_galaxy(
     )
     prov['preset'] = inst.provenance
     prov['band'] = inst.band
+    if balmer_absorption_ew_rest_A > 0:
+        prov['balmer_absorption'] = {k: v for k, v in cont_spec.provenance.items()
+                                     if k.startswith('balmer_absorption_')}
     return scene, order_images, prov, inst
 
 
@@ -575,6 +617,11 @@ def load_cess_1d_source(
     use_model_flux=True,
     pad_wave_range_A=(1500.0, 20000.0),
     linked_rows=None,
+    use_tractor_morphology=False,
+    tractor_row=None,
+    pixel_scale_arcsec=.074,
+    rng=None,
+    numeric_type_map=None,
 ):
     """Load one galaxy (SED + morphology + redshift + sky coords) from a CESS 1D HDF5 product.
 
@@ -634,14 +681,23 @@ def load_cess_1d_source(
             if spectrum is None:
                 raise ValueError(f'CESS product row {row} is flagged invalid (data_mask==2)')
 
-    q = float(np.clip(vals.get('baratio', 0.6), 0.1, 1.0))
-    n_sersic = float(np.clip(vals.get('n', 1.0), 0.5, 8.0))
-    re_raw = float(vals.get('Re', 5.0))
-    re_pix = re_raw / math.sqrt(q) if re_definition == 'circularized' else re_raw
-    re_pix = max(0.5, re_pix)
-    pa_deg = float(vals.get('PA', 0.0))
-    morphology = Sersic(re_pixel=re_pix, n=n_sersic, axis_ratio=q, pa_deg=pa_deg)
+    extra = {}
+    if use_tractor_morphology:
+        tractor = parse_tractor_morphology(
+            vals if tractor_row is None else tractor_row, pixel_scale_arcsec=pixel_scale_arcsec,
+            rng=rng, numeric_type_map=numeric_type_map)
+        morphology = tractor.morphology
+        extra['tractor_morphology'] = tractor
+    else:
+        q = float(np.clip(vals.get('baratio', 0.6), 0.1, 1.0))
+        n_sersic = float(np.clip(vals.get('n', 1.0), 0.2, 8.0))
+        re_raw = float(vals.get('Re', 5.0))
+        re_pix = re_raw / math.sqrt(q) if re_definition == 'circularized' else re_raw
+        re_pix = max(0.5, re_pix)
+        pa_deg = float(vals.get('PA', 0.0))
+        morphology = Sersic(re_pixel=re_pix, n=n_sersic, axis_ratio=q, pa_deg=pa_deg)
     return {
+        **extra,
         'source_id': source_id,
         'row': int(row),
         'ra_deg': float(vals.get('RA', 0.0)),

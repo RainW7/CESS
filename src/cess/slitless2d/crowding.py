@@ -9,15 +9,20 @@ import math
 
 import numpy as np
 
+from .diagnostics import deterministic_rng
 from .kinematics import fit_kinematics_2d, fit_multiroll_kinematics_2d
 from .models import Spectrum
+from .observation import Galaxy
 from .orders import DualGratingInwardDispersion
 from .presets import get_csst_preset
+from .psf2d import BAND_PSF_REFERENCE
 from .scene import _pair
-from .source import (Sampling, component_bounds, render_component, render_component_subset,
+from .source import (Component, Sampling, Sersic, component_bounds, make_line_complex_components,
+                     render_component, render_component_subset,
                      render_static_separable_fft, spatial_samples)
 
 __all__ = [
+    'galaxy_surface_density_per_deg2', 'stellar_surface_density_per_deg2', 'generate_realistic_crowding_field',
     'build_contamination_mask', 'build_contaminant_slope_basis', 'extract_target_cutout_and_contaminants',
     'fit_crowded_kinematics_2d', 'fit_crowded_multiroll_kinematics_2d',
 ]
@@ -317,3 +322,178 @@ def fit_crowded_multiroll_kinematics_2d(
     result = fit_multiroll_kinematics_2d(prepared, robust_sigma_clip=clip, **fit_kwargs)
     result.update(strategy=strategy, n_contaminants=sum(counts), n_contaminants_per_visit=counts)
     return result
+
+
+def _count_magnitudes(mag_ab, band):
+    m = np.asarray(mag_ab, float)
+    if band not in BAND_PSF_REFERENCE or not np.isfinite(m).all():
+        raise ValueError('Require finite AB magnitudes and a GU, GV or GI band')
+    return m
+
+
+def galaxy_surface_density_per_deg2(mag_ab, *, band='GI') -> np.ndarray:
+    """Differential counts per AB mag per deg², intended for 14–26 AB.
+
+    Quadratic approximation to COSMOS2020 i counts (Weaver et al. 2022,
+    Table 2, Farmer, doi:10.3847/1538-4365/ac3078), extrapolated below
+    19.25. Adopt 65% normalization for the requested optical field depth.
+    Use the same broadband prior for all three dispersed windows.
+    """
+    x = _count_magnitudes(mag_ab, band)-21.
+    return np.asarray(.65*10.**(3.750 + .395*x - .01846*x*x))
+
+
+def stellar_surface_density_per_deg2(mag_ab, *, galactic_lat_deg=50., band='GI') -> np.ndarray:
+    """Differential counts per AB mag per deg² for a smooth high-latitude sky.
+
+    Approximate the TRILEGAL high-latitude regime (Dal Tio et al. 2022,
+    Fig. 20, doi:10.3847/1538-4365/ac7be6) with a disk column scaling,
+    normalized to ~2700 stars at 14–24 AB and |b|=50 deg.
+    """
+    m = _count_magnitudes(mag_ab, band)
+    b = np.asarray(galactic_lat_deg, float)
+    if not np.isfinite(b).all():
+        raise ValueError('Require finite Galactic latitude')
+    column = np.sin(np.deg2rad(50.))/np.sin(np.deg2rad(np.clip(abs(b), 10., 90.)))
+    return np.asarray(800.*10.**(.12*(m-24.))*column)
+
+
+def _count_cdf(lo, hi, density):
+    m = np.linspace(lo, hi, 1025)
+    counts = density(m)
+    return m, np.r_[0., np.cumsum(.5*(counts[:-1]+counts[1:])*np.diff(m))]
+
+
+def _catalog_pool(rows, band, lo, hi):
+    columns = ('MAG_Z', 'MAG_R') if band == 'GI' else ('MAG_R', 'MAG_Z')
+    pool = []
+    depth = lo
+    for row in rows:
+        mag = next((float(row[k]) for k in ('mag_ab', *columns)
+                    if row.get(k) is not None and np.isfinite(float(row[k]))), None)
+        if mag is None or not 14 <= mag <= 26:
+            continue
+        if lo <= mag <= hi:
+            pool.append((mag, row))
+        depth = max(depth, min(mag, hi))
+    return pool, depth if pool else lo
+
+
+def _field_galaxy(mag, row, rng, scale, sf_fraction):
+    from cess.morphology.physical import sample_physical_morphology
+
+    if 'z' in row:
+        z = float(row['z'])
+        if not 0 < z < np.inf:
+            raise ValueError('Catalog galaxies require positive finite z')
+    else:
+        # Smail p(z) ~ z² exp[-(z/z0)^1.5], truncated by rejection.
+        z0 = .62*10.**(.12*(mag-24.))
+        z = 0.
+        while not .05 <= z <= 2.2:
+            z = z0*rng.gamma(2.)**(2/3)
+    flux = row.get('line_flux_erg_cm2_s')
+    sf = rng.random() < sf_fraction if flux is None else float(flux) > 0
+    # Broad apparent luminosity / mass proxy with larger passive M/L.
+    log_mass = np.clip(10.1-.4*(mag-23.) + 2*math.log10(z/.7)
+                       + (0. if sf else .4) + rng.normal(0., .3), 7., 11.7)
+    n, re, pa, q = sample_physical_morphology(
+        log_mass, z, rng=rng, log_sfr=log_mass-9.5 if sf else -np.inf, arcsecperpix=scale)
+    morph = Sersic(float(row.get('re_arcsec', re*scale))/scale, float(row.get('sersic_n', n)),
+                   float(row.get('axis_ratio', q)), float(row.get('pa_deg', pa)))
+    slope = float(row['spectral_slope']) if 'spectral_slope' in row else rng.normal(-.35 if sf else 2., .4)
+    return morph, z, sf, slope
+
+
+def _field_lines(morph, z, row, band, fnu, slope, rng):
+    lo, hi = BAND_PSF_REFERENCE[band][2]
+    components, equivalent_widths = [], {}
+    catalog_flux = row.get('line_flux_erg_cm2_s')
+    if catalog_flux is not None and not 0 <= float(catalog_flux) < np.inf:
+        raise ValueError('Catalog line flux must be finite and nonnegative')
+    for name, rest in [('Halpha_NII_SII', 6562.8), ('OIII_Hbeta', 5006.84), ('OII', 3727.4)]:
+        wave = rest*(1+z)
+        # microJy -> erg cm^-2 s^-1 Angstrom^-1. EW_obs = (1+z) EW_rest.
+        flam = fnu*(wave/7500.)**slope*1.e-29*2.99792458e18/wave**2
+        ew = rng.lognormal(math.log(50.), .55) if catalog_flux is None else float(catalog_flux)/(flam*(1+z))
+        group = make_line_complex_components(morph, redshift=z, primary_flux_erg_cm2_s=flam*ew*(1+z),
+                                             complex_name=name)
+        visible = [c for c in group if lo <= c.spectrum.wavelength_A <= hi]
+        if visible:
+            components.extend(visible)
+            equivalent_widths[name] = ew
+    return components, equivalent_widths
+
+
+def generate_realistic_crowding_field(
+    target_xy, *, band='GI', chip_id=1, field_radius_arcsec=60., mag_range_ab=(16., 24.),
+    galactic_lat_deg=50., seed=None, rng=None, pixel_scale_arcsec=.074,
+    include_emission_lines=True, include_stars=True, catalog_rows=None, sf_fraction=.70,
+    max_sources=2500,
+) -> tuple[list[Galaxy], dict]:
+    """Poisson field in a circular aperture, with continuum AB defined at 7500 Å.
+
+    Use the catalogue as an empirical distribution (resampling with replacement)
+    to its depth, with independent Poisson counts for the fainter tail and stars.
+    A supplied line flux sets the primary flux of each visible complex. Positions
+    are detector pixels before dispersion. Source records follow the Galaxy list.
+    """
+    center = np.asarray(target_xy, float)
+    lo, hi = map(float, mag_range_ab)
+    if (center.shape != (2,) or not np.isfinite(center).all() or not 14 <= lo < hi <= 26
+            or not 0 < field_radius_arcsec < np.inf or not 0 < pixel_scale_arcsec < np.inf
+            or not np.isfinite(galactic_lat_deg) or not 0 <= sf_fraction <= 1
+            or not isinstance(max_sources, (int, np.integer)) or max_sources < 0):
+        raise ValueError('Invalid field geometry, magnitude limits, source cap or population fraction')
+    if rng is not None and seed is not None:
+        raise ValueError('Supply either rng or seed')
+    if rng is None:
+        rng = np.random.default_rng() if seed is None else deterministic_rng(seed, 'crowding', band, chip_id)
+    area = math.pi*(field_radius_arcsec/3600.)**2
+    pool, depth = _catalog_pool(() if catalog_rows is None else catalog_rows, band, lo, hi)
+    m, cumulative = _count_cdf(lo, hi, lambda x: galaxy_surface_density_per_deg2(x, band=band))
+    bright = np.interp(depth, m, cumulative)
+    ms, stars = _count_cdf(lo, hi, lambda x: stellar_surface_density_per_deg2(
+        x, band=band, galactic_lat_deg=galactic_lat_deg))
+    means = area*np.array([bright, cumulative[-1]-bright, stars[-1] if include_stars else 0.])
+    counts = rng.poisson(means)
+    drawn = int(counts.sum())
+    if drawn > max_sources:
+        counts = rng.multivariate_hypergeometric(counts, max_sources)
+    n_cat, n_tail, n_star = map(int, counts)
+    samples = [(*pool[i], 'catalog') for i in rng.integers(len(pool), size=n_cat)] if n_cat else []
+    tail = np.interp(rng.uniform(bright, cumulative[-1], n_tail), cumulative, m)
+    samples.extend((float(mag), {}, 'analytic') for mag in tail)
+    star_mags = np.interp(rng.uniform(0., stars[-1], n_star), stars, ms)
+    samples.extend((float(mag), {}, 'stellar') for mag in star_mags)
+    wave = np.arange(1500., 20001., 50.)
+    galaxies, records = [], []
+    for i, (mag, row, origin) in enumerate(samples):
+        radius = field_radius_arcsec*math.sqrt(rng.random())/pixel_scale_arcsec
+        angle = rng.uniform(0., 2*math.pi)
+        xy = tuple(map(float, center + radius*np.array([math.cos(angle), math.sin(angle)])))
+        kind = 'star' if origin == 'stellar' else 'galaxy'
+        if kind == 'star':
+            morph, z, sf = Sersic(.5, .5, 1.), 0., False
+            # Local G/K/M dwarf continuum slopes near 7500 Angstrom.
+            slope = rng.normal(rng.choice([.5, 1.4, 2.8], p=[.15, .30, .55]), .20)
+        else:
+            morph, z, sf, slope = _field_galaxy(mag, row, rng, pixel_scale_arcsec, sf_fraction)
+        fnu = 10.**(.4*(23.9-mag))
+        continuum = Spectrum(wave, fnu*(wave/7500.)**slope)
+        lines, ews = [], {}
+        if include_emission_lines and sf:
+            lines, ews = _field_lines(morph, z, row, band, fnu, slope, rng)
+        components = (Component(morph, continuum, name='continuum'), *lines)
+        source_id = f'neighbor_{kind}_{i}'
+        galaxies.append(Galaxy(source_id, xy, components))
+        records.append(dict(source_id=source_id, source_xy=xy, kind=kind, origin=origin, mag_ab=mag,
+                            z=z, star_forming=sf, spectral_slope=slope, re_arcsec=morph.re_pixel*pixel_scale_arcsec,
+                            sersic_n=morph.n, axis_ratio=morph.axis_ratio, pa_deg=morph.pa_deg,
+                            has_emission_lines=bool(lines), rest_ew_A=ews, line_names=[c.name for c in lines]))
+    return galaxies, dict(n_galaxies=n_cat+n_tail, n_stars=n_star, n_total=len(galaxies),
+                          n_emission_line_galaxies=sum(r['has_emission_lines'] for r in records),
+                          field_area_deg2=area, mag_range_ab=(lo, hi), galactic_lat_deg=galactic_lat_deg,
+                          band=band, chip_id=chip_id, source_records=records, n_catalog=n_cat,
+                          n_analytic=n_tail, catalog_max_mag_ab=depth if pool else None,
+                          n_before_cap=drawn, seed=seed, pixel_scale_arcsec=pixel_scale_arcsec)

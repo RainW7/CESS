@@ -20,10 +20,96 @@ import numpy as np
 from cess.io.input_quality import FLAG_MEANINGS, POLICY, POLICY_VERSION
 from cess.io.products import open_product
 from .bayesed import load_bayesed_spectrum
+from .source import Sersic
 
 
 def _text(value):
     return value.decode('utf-8') if isinstance(value, bytes) else str(value)
+
+
+SEEDCAT2_TRACTOR_TYPE_MAP = {1: 'REX', 2: 'EXP', 3: 'DEV', 4: 'SER'}
+
+
+@dataclass(frozen=True)
+class TractorMorphology:
+    """Tractor photometric shape and independently specified kinematic projection."""
+    morphology: Sersic
+    tractor_type: str
+    unresolved_psf: bool
+    re_arcsec: float
+    re_pixel: float
+    sersic_n: float
+    morph_axis_ratio: float
+    pa_deg: float
+    ellipticity: float
+    shape_r_snr: float | None
+    inclination_decoupled: bool
+    kinematic_inclination_deg: float | None
+    kinematic_sin_i: float | None
+    kinematic_axis_ratio: float | None
+    provenance: dict
+
+
+def parse_tractor_morphology(row, *, pixel_scale_arcsec=.074, rng=None, q0=.20,
+                             unresolved_re_arcsec=.037, clip_n=(.2, 8.),
+                             numeric_type_map=None) -> TractorMorphology:
+    """Convert a DR9 mapping or structured row. SHAPE_R is a semi-major radius in arcsec."""
+    if (not np.isfinite([pixel_scale_arcsec, unresolved_re_arcsec]).all()
+            or min(pixel_scale_arcsec, unresolved_re_arcsec) <= 0 or not 0 <= q0 < 1
+            or not .2 <= clip_n[0] <= clip_n[1] <= 8):
+        raise ValueError('Invalid pixel scale, unresolved radius, q0 or clip_n')
+    keys = row.keys() if hasattr(row, 'keys') else row.dtype.names
+    values = {_text(key).upper(): row[key] for key in keys}
+    raw = values.get('TYPE')
+    if not isinstance(raw, (str, bytes)):
+        if numeric_type_map is None or raw not in numeric_type_map:
+            raise ValueError(f'Unknown numeric Tractor TYPE {raw!r}; supply numeric_type_map')
+        raw = numeric_type_map[raw]
+    kind = _text(raw).strip().upper()
+    if kind not in ('EXP', 'DEV', 'REX', 'SER', 'PSF'):
+        raise ValueError(f'Unknown Tractor TYPE {kind!r}')
+    radius = float(values.get('SHAPE_R', np.nan))
+    unresolved = kind == 'PSF' or not np.isfinite(radius) or radius <= 0
+    re = float(unresolved_re_arcsec) if unresolved else radius
+    if kind == 'SER':
+        n = float(np.clip(values.get('SERSIC', np.nan), *clip_n))
+    else:
+        n = {'PSF': .5, 'DEV': 4.}.get(kind, 1.)
+    decoupled = unresolved or kind == 'REX'
+    e, pa = 0., 0.
+    if kind not in ('REX', 'PSF'):
+        e1, e2 = (float(values.get(key, 0.)) for key in ('SHAPE_E1', 'SHAPE_E2'))
+        e = float(np.hypot(e1, e2))
+        pa = float(.5*np.degrees(np.arctan2(e2, e1)))
+        if unresolved and not e < 1:
+            e, pa = 0., 0.
+    q = (1.-e)/(1.+e)
+    morph = Sersic(re/pixel_scale_arcsec, n, q, pa)
+
+    snr = None
+    if not unresolved:
+        for key in ('SHAPE_R_ERR', 'SHAPE_R_IVAR'):
+            error = values.get(key)
+            if error is not None and np.isfinite(error) and error > 0:
+                snr = float(radius/error if key.endswith('ERR') else radius*np.sqrt(error))
+                break
+
+    cos_i = None
+    if not decoupled:
+        cos_i = np.sqrt(np.clip((q*q-q0*q0)/(1.-q0*q0), 0., 1.))
+    elif rng is not None:
+        cos_i = np.random.default_rng(rng).uniform()
+    inc = sin_i = kin_q = None
+    if cos_i is not None:
+        inc = float(np.degrees(np.arccos(cos_i)))
+        sin_i = float(np.sqrt(1.-cos_i**2))
+        kin_q = float(np.sqrt(cos_i**2 + q0**2*sin_i**2))
+    provenance = dict(pixel_scale_arcsec=pixel_scale_arcsec, q0=q0, clip_n=tuple(clip_n),
+                      radius_source='unresolved_re_arcsec' if unresolved else 'SHAPE_R',
+                      inclination_source='shape' if not decoupled else
+                      ('isotropic' if rng is not None else 'unspecified'))
+    return TractorMorphology(morph, kind, unresolved, re, morph.re_pixel, n, q, pa, e,
+                             snr, decoupled, inc, sin_i, kin_q, provenance)
 
 
 def _signature(path):

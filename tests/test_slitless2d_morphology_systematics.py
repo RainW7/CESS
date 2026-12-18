@@ -96,7 +96,7 @@ def test_clump_validation():
     clump = ClumpSpec(1., 45., .3)
     for key, values in {
         'radius_re': [-1.], 'azimuth_deg': [np.nan], 'flux_fraction': [-.1, 0., 1., 1.1],
-        're_over_disk_re': [0.], 're_pixel': [-1.], 'n': [.49, 8.1], 'axis_ratio': [0., 1.1],
+        're_over_disk_re': [0.], 're_pixel': [-1.], 'n': [.19, 8.1], 'axis_ratio': [0., 1.1],
         'delta_v_km_s': [-.05 * C_KMS, .05 * C_KMS], 'sigma_v_km_s': [-1., .05 * C_KMS],
         'nii_to_ha': [-.1, np.inf],
     }.items():
