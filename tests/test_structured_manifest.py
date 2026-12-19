@@ -229,3 +229,32 @@ def test_structured_mge_source_links_and_inherited_descriptor_are_not_weakened(
         handle['catalog/mge_morphology/selected_parameters'][0, 0] = 999.
     with pytest.raises(ValueError, match='linked to the original source row'):
         manifest.verify_product(job, state)
+
+
+def test_per_band_invalid_rows_verified_on_h5py_datasets(tmp_path):
+    """Regression: 2D h5py.Dataset must use sorted integer indices, not 1D bool masks."""
+    job, _ = fixture_job(tmp_path)
+    path = make_product(job)
+    with h5py.File(str(path), 'r+') as handle:
+        cfg = json.loads(handle.attrs['config_json'])
+        cfg['band_mask_policy'] = 'per_band'
+        handle.attrs['config_json'] = json.dumps(cfg)
+        n = len(handle['ID'])
+        handle['data_mask'][:] = 1
+        active = np.ones(n, dtype=bool)
+        target_row = 0
+        for band in ('GU', 'GV', 'GI'):
+            mask = active.copy()
+            if band == 'GU':
+                mask[target_row] = False
+                handle[band + '/spec_mask'][target_row, :] = False
+                handle[band + '/flux_ujy_with_noise'][target_row, :] = np.nan
+            handle.create_dataset(band + '/band_valid_mask', data=mask)
+    options = manifest.normalise_options(job['options'])
+    with h5py.File(str(path), 'r') as handle:
+        manifest._structure(handle, n, job['mode'], options)
+    with h5py.File(str(path), 'r+') as handle:
+        handle['GU/spec_mask'][target_row, 0] = True
+    with h5py.File(str(path), 'r') as handle:
+        with pytest.raises(ValueError, match='Invalid band contains simulated pixels: GU'):
+            manifest._structure(handle, n, job['mode'], options)

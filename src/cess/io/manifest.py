@@ -668,9 +668,10 @@ def _structure(handle, count, mode, options, source=None, config=None):
                 data = _dataset(handle, band+'/band_valid_mask', shape=(count,))
                 _require(data.dtype == np.dtype(bool), 'Wrong band validity dtype')
                 valid.append(data[:])
-                if (~valid[-1]).any():
-                    _require(not handle[band+'/spec_mask'][~valid[-1]].any() and
-                             np.isnan(handle[band+'/flux_ujy_with_noise'][~valid[-1]]).all(),
+                invalid_rows = np.flatnonzero(~valid[-1])
+                if invalid_rows.size:
+                    _require(not handle[band+'/spec_mask'][invalid_rows].any() and
+                             np.isnan(handle[band+'/flux_ujy_with_noise'][invalid_rows]).all(),
                              'Invalid band contains simulated pixels: '+band)
             _require(np.array_equal(np.logical_or.reduce(valid), active), 'Band validity differs from data_mask')
         if options['apply_photometric']:
